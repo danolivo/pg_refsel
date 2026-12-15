@@ -1,0 +1,36 @@
+name: CI
+
+on:
+  push:
+  pull_request:
+
+jobs:
+  test:
+    runs-on: ubuntu-24.04
+    env:
+      PG_CONFIG: /usr/lib/postgresql/18/bin/pg_config
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install PostgreSQL 18
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y postgresql-common
+          sudo /usr/share/postgresql-common/pgdg/apt.postgresql.org.sh -y
+          sudo apt-get install -y postgresql-18 postgresql-server-dev-18
+
+      - name: Build and install
+        run: |
+          make PG_CONFIG=$PG_CONFIG
+          sudo make install PG_CONFIG=$PG_CONFIG
+
+      - name: Start a cluster
+        run: |
+          sudo -u postgres /usr/lib/postgresql/18/bin/initdb -D /tmp/pgdata -A trust
+          sudo -u postgres /usr/lib/postgresql/18/bin/pg_ctl -D /tmp/pgdata -l /tmp/pg.log \
+            -o "-p 5499 -k /tmp -c session_preload_libraries=pg_refsel" start
+
+      - name: Regression test
+        run: |
+          make installcheck PG_CONFIG=$PG_CONFIG PGHOST=/tmp PGPORT=5499 PGUSER=postgres || \
+            { cat regression.diffs; exit 1; }

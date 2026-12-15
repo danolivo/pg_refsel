@@ -1,0 +1,1086 @@
+/*-------------------------------------------------------------------------
+ *
+ * pg_refsel.c
+ *	  Selectivity of "reference = id" clauses for 1C:Enterprise-style schemas,
+ *	  where references are bytea columns that are not declared as foreign keys.
+ *
+ * Columns are recognised by name and type, following the 1C naming scheme
+ * (identifiers are folded to lower case by PostgreSQL):
+ *
+ *	 reference	 a bytea column whose name ends in "rref" and is not "_idrref"
+ *				 (_fld123rref, _recorderrref, _fld45_rrref, _document7_idrref);
+ *	 target id	 a bytea column named "_idrref" with a unique single-column
+ *				 index on it;
+ *	 kind		 for a reference "<x>_rrref" the column "<x>_rtref", for
+ *				 "<x>rref" the column "<x>tref" (_recordertref), if it exists;
+ *				 the kind value that means table "_<word><N>" is N as a 4-byte
+ *				 big-endian integer;
+ *	 empty		 16 zero bytes: "no object".
+ *
+ * The target of a reference is not looked up anywhere: it is the table on
+ * the other side of the clause.  Nothing is enforced and nothing in a plan
+ * is rewritten; the knowledge is used only to estimate selectivity.
+ *
+ * Division of work:
+ *
+ * - get_relation_info_hook classifies the columns of every base relation
+ *   of the query being planned (references, kind columns, target id) and
+ *   stores that in the extension's own per-query state.  Not in
+ *   root->fkey_list: the core would consume such entries with its own FK
+ *   formula, which knows nothing about empty references.
+ *
+ * - The selectivity functions of the operator attached with refsel_attach()
+ *   (normally =(bytea,bytea)) look a clause up in that state.  On a hit they
+ *   apply reference semantics; otherwise they call the operator's original
+ *   estimator, saved at attach time.
+ *
+ * Let P_nz be the share of R's rows (after R's own restrictions) holding a
+ * non-empty reference into T.  Then
+ *	   inner/outer join, parameterized scan:  sel = P_nz / T.tuples
+ *	   semi/anti join, R outside, T inside:   sel = P_nz * T.rows / T.tuples
+ * (for anti joins the core takes 1 - sel).  When the clause reaches T.id
+ * through an equivalence class rather than from R.ref itself, R's rows have
+ * already been equated to another member below, and P_nz is taken as 1.
+ *
+ * Copyright (c) 2026, Andrei Lepikhov
+ *
+ *-------------------------------------------------------------------------
+ */
+#include "postgres.h"
+
+#include "access/genam.h"
+#include "access/htup_details.h"
+#include "access/table.h"
+#include "catalog/namespace.h"
+#include "catalog/pg_type_d.h"
+#include "catalog/pg_statistic_ext.h"
+#include "commands/extension.h"
+#include "commands/trigger.h"
+#include "fmgr.h"
+#include "miscadmin.h"
+#include "nodes/makefuncs.h"
+#include "nodes/pathnodes.h"
+#include "optimizer/optimizer.h"
+#include "optimizer/pathnode.h"
+#include "optimizer/plancat.h"
+#include "optimizer/planner.h"
+#include "parser/parsetree.h"
+#include "statistics/statistics.h"
+#include "utils/array.h"
+#include "utils/builtins.h"
+#include "utils/guc.h"
+#include "utils/inval.h"
+#include "utils/lsyscache.h"
+#include "utils/memutils.h"
+#include "utils/rel.h"
+#include "utils/selfuncs.h"
+#include "utils/typcache.h"
+
+PG_MODULE_MAGIC_EXT(.name = "pg_refsel", .version = "0.1");
+
+/* GUCs */
+static bool refsel_enabled = true;
+static bool refsel_trace = false;
+
+/* Saved hooks */
+static planner_hook_type prev_planner_hook = NULL;
+static get_relation_info_hook_type prev_get_relation_info_hook = NULL;
+
+/* 1C naming scheme, lower case as stored in the catalog */
+#define REF_SUFFIX		"rref"
+#define KIND_SUFFIX		"tref"
+#define CREF_SUFFIX		"_rrref"
+#define CKIND_SUFFIX	"_rtref"
+#define ID_COLUMN		"_idrref"
+#define REF_LEN			16
+
+/* ------------------------------------------------------------------------
+ * Attached operators and their original estimators (table refsel_operator)
+ * ------------------------------------------------------------------------
+ */
+typedef struct OprEntry
+{
+	Oid			opr;
+	Oid			oldrest;
+	Oid			oldjoin;
+} OprEntry;
+
+static MemoryContext cache_ctx = NULL;
+static bool cache_valid = false;
+static Oid	opr_table_oid = InvalidOid;
+static List *oprs = NIL;		/* of OprEntry */
+
+static void
+invalidate_cache(Datum arg, Oid relid)
+{
+	if (relid == InvalidOid || relid == opr_table_oid)
+		cache_valid = false;
+}
+
+static void
+ensure_cache(void)
+{
+	Oid			extoid;
+	MemoryContext old;
+	Relation	rel;
+	SysScanDesc scan;
+	HeapTuple	tup;
+
+	if (cache_valid)
+		return;
+
+	if (cache_ctx == NULL)
+		cache_ctx = AllocSetContextCreate(TopMemoryContext, "pg_refsel cache",
+										  ALLOCSET_SMALL_SIZES);
+	MemoryContextReset(cache_ctx);
+	oprs = NIL;
+	opr_table_oid = InvalidOid;
+
+	if (!IsTransactionState())
+		return;
+	extoid = get_extension_oid("pg_refsel", true);
+	if (!OidIsValid(extoid))
+		return;					/* not cached: re-check next time */
+	opr_table_oid = get_relname_relid("refsel_operator", get_extension_schema(extoid));
+	if (!OidIsValid(opr_table_oid))
+		return;
+
+	old = MemoryContextSwitchTo(cache_ctx);
+	rel = table_open(opr_table_oid, AccessShareLock);
+	scan = systable_beginscan(rel, InvalidOid, false, NULL, 0, NULL);
+	while (HeapTupleIsValid(tup = systable_getnext(scan)))
+	{
+		bool		isnull[4];
+		Datum		v[4];
+		OprEntry   *e = palloc0(sizeof(OprEntry));
+
+		heap_deform_tuple(tup, RelationGetDescr(rel), v, isnull);
+		e->opr = DatumGetObjectId(v[0]);
+		e->oldrest = isnull[1] ? InvalidOid : DatumGetObjectId(v[1]);
+		e->oldjoin = isnull[2] ? InvalidOid : DatumGetObjectId(v[2]);
+		oprs = lappend(oprs, e);
+	}
+	systable_endscan(scan);
+	table_close(rel, AccessShareLock);
+	MemoryContextSwitchTo(old);
+	cache_valid = true;
+}
+
+static OprEntry *
+find_opr(Oid opr)
+{
+	ListCell   *lc;
+
+	foreach(lc, oprs)
+	{
+		OprEntry   *e = lfirst(lc);
+
+		if (e->opr == opr)
+			return e;
+	}
+	return NULL;
+}
+
+/* ------------------------------------------------------------------------
+ * Per-query state
+ * ------------------------------------------------------------------------
+ */
+
+/* what one reference means for the estimate */
+typedef struct RefDecl
+{
+	Oid			conrelid;
+	AttrNumber	conatt;
+	Oid			reftype;
+	Oid			refcoll;
+	Oid			refrelid;
+	AttrNumber	refatt;
+	bool		has_disc;
+	AttrNumber	discatt;
+	Oid			disctype;
+	Oid			disccoll;
+	Datum		discval;		/* kind value meaning refrelid */
+	bool		has_empty;
+	Datum		emptyval;
+} RefDecl;
+
+typedef struct RefColInfo
+{
+	AttrNumber	att;
+	AttrNumber	discatt;		/* 0 if the reference has a single kind */
+} RefColInfo;
+
+/* classification of one base relation */
+typedef struct RelRefs
+{
+	Index		rti;
+	Oid			relid;
+	List	   *refcols;		/* of RefColInfo */
+	AttrNumber	idatt;			/* unique "_idrref", or 0 */
+	bool		has_code;
+	int32		code;			/* N of "_<word><N>" */
+} RelRefs;
+
+/* a reference column of R pointing into T, with its cached P_nz */
+typedef struct RefCol
+{
+	Index		rti;
+	Index		trti;
+	RefDecl    *decl;
+	bool		pnz_done;
+	double		pnz;			/* < 0: unknown */
+} RefCol;
+
+typedef struct QState
+{
+	PlannerInfo *root;
+	int			depth;
+	List	   *rels;			/* of RelRefs */
+	List	   *cols;			/* of RefCol, created on demand */
+} QState;
+
+static MemoryContext qctx = NULL;
+static List *qstates = NIL;
+static int	planner_depth = 0;
+
+static QState *
+get_qstate(PlannerInfo *root, bool create)
+{
+	ListCell   *lc;
+	QState	   *qs;
+
+	foreach(lc, qstates)
+	{
+		qs = lfirst(lc);
+		if (qs->root == root)
+			return qs;
+	}
+	if (!create)
+		return NULL;
+	qs = MemoryContextAllocZero(qctx, sizeof(QState));
+	qs->root = root;
+	qs->depth = planner_depth;
+	qstates = lappend(qstates, qs);
+	return qs;
+}
+
+/* forget states created at this planner nesting depth or deeper */
+static void
+drop_qstates(int depth)
+{
+	List	   *keep = NIL;
+	ListCell   *lc;
+
+	if (depth <= 1)
+	{
+		qstates = NIL;
+		if (qctx)
+			MemoryContextReset(qctx);
+		return;
+	}
+	foreach(lc, qstates)
+	{
+		QState	   *qs = lfirst(lc);
+
+		if (qs->depth < depth)
+			keep = lappend(keep, qs);
+	}
+	qstates = keep;
+}
+
+static PlannedStmt *
+refsel_planner(Query *parse, const char *query_string, int cursorOptions,
+			   ParamListInfo boundParams)
+{
+	PlannedStmt *result;
+	MemoryContext old;
+
+	if (qctx == NULL)
+		qctx = AllocSetContextCreate(TopMemoryContext, "pg_refsel query state",
+									 ALLOCSET_SMALL_SIZES);
+	planner_depth++;
+	PG_TRY();
+	{
+		if (refsel_enabled)
+			ensure_cache();
+		if (prev_planner_hook)
+			result = prev_planner_hook(parse, query_string, cursorOptions, boundParams);
+		else
+			result = standard_planner(parse, query_string, cursorOptions, boundParams);
+	}
+	PG_FINALLY();
+	{
+		old = MemoryContextSwitchTo(qctx);
+		drop_qstates(planner_depth);
+		MemoryContextSwitchTo(old);
+		planner_depth--;
+	}
+	PG_END_TRY();
+
+	return result;
+}
+
+static bool
+ends_with(const char *s, const char *suffix)
+{
+	size_t		ls = strlen(s),
+				lx = strlen(suffix);
+
+	return ls > lx && pg_strcasecmp(s + ls - lx, suffix) == 0;
+}
+
+/* the kind column paired with reference column 'name', or 0 */
+static AttrNumber
+kind_column(Relation rel, const char *name)
+{
+	char		buf[NAMEDATALEN];
+	size_t		len = strlen(name);
+	AttrNumber	att;
+
+	if (ends_with(name, CREF_SUFFIX))
+		snprintf(buf, sizeof(buf), "%.*s%s", (int) (len - strlen(CREF_SUFFIX)), name, CKIND_SUFFIX);
+	else
+		snprintf(buf, sizeof(buf), "%.*s%s", (int) (len - strlen(REF_SUFFIX)), name, KIND_SUFFIX);
+
+	att = get_attnum(RelationGetRelid(rel), buf);
+	if (att == InvalidAttrNumber ||
+		TupleDescAttr(RelationGetDescr(rel), att - 1)->atttypid != BYTEAOID)
+		return 0;
+	return att;
+}
+
+/* N from a table name "_<letters><N>"; false if the name has another shape */
+static bool
+table_code(const char *relname, int32 *code)
+{
+	const char *p = relname;
+	long		n;
+	char	   *end;
+
+	if (*p++ != '_' || !isalpha((unsigned char) *p))
+		return false;
+	while (isalpha((unsigned char) *p))
+		p++;
+	if (!isdigit((unsigned char) *p))
+		return false;
+	errno = 0;
+	n = strtol(p, &end, 10);
+	if (*end != '\0' || errno != 0 || n < 0 || n > PG_INT32_MAX)
+		return false;
+	*code = (int32) n;
+	return true;
+}
+
+/* is there a unique, unconditional single-column index on att? */
+static bool
+unique_on(RelOptInfo *rel, AttrNumber att)
+{
+	ListCell   *lc;
+
+	foreach(lc, rel->indexlist)
+	{
+		IndexOptInfo *ix = lfirst(lc);
+
+		if (ix->unique && ix->immediate && ix->nkeycolumns == 1 &&
+			ix->indexkeys[0] == att && ix->indpred == NIL)
+			return true;
+	}
+	return false;
+}
+
+/* The decision: classify the columns of this base relation. */
+static void
+refsel_get_relation_info(PlannerInfo *root, Oid relationObjectId,
+						 bool inhparent, RelOptInfo *rel)
+{
+	Relation	r;
+	TupleDesc	desc;
+	RelRefs    *rr;
+	MemoryContext old;
+
+	if (prev_get_relation_info_hook)
+		prev_get_relation_info_hook(root, relationObjectId, inhparent, rel);
+
+	if (!refsel_enabled || planner_depth == 0 ||
+		rel->reloptkind != RELOPT_BASEREL || inhparent)
+		return;
+
+	old = MemoryContextSwitchTo(qctx);
+	rr = palloc0(sizeof(RelRefs));
+	rr->rti = rel->relid;
+	rr->relid = relationObjectId;
+
+	r = table_open(relationObjectId, NoLock);	/* locked by the planner */
+	desc = RelationGetDescr(r);
+	for (int i = 0; i < desc->natts; i++)
+	{
+		Form_pg_attribute a = TupleDescAttr(desc, i);
+		const char *name = NameStr(a->attname);
+
+		if (a->attisdropped || a->atttypid != BYTEAOID)
+			continue;
+		if (pg_strcasecmp(name, ID_COLUMN) == 0)
+		{
+			if (unique_on(rel, a->attnum))
+				rr->idatt = a->attnum;
+		}
+		else if (ends_with(name, REF_SUFFIX))
+		{
+			RefColInfo *ci = palloc0(sizeof(RefColInfo));
+
+			ci->att = a->attnum;
+			ci->discatt = kind_column(r, name);
+			rr->refcols = lappend(rr->refcols, ci);
+		}
+	}
+	rr->has_code = table_code(RelationGetRelationName(r), &rr->code);
+	table_close(r, NoLock);
+
+	if (rr->refcols != NIL || rr->idatt != 0)
+	{
+		QState	   *qs = get_qstate(root, true);
+
+		qs->rels = lappend(qs->rels, rr);
+		if (refsel_trace)
+			elog(NOTICE, "pg_refsel: rti %u %s: %d reference column(s)%s",
+				 rr->rti, get_rel_name(relationObjectId), list_length(rr->refcols),
+				 rr->idatt ? ", target id" : "");
+	}
+	MemoryContextSwitchTo(old);
+}
+
+static RelRefs *
+find_rel(QState *qs, Index rti)
+{
+	ListCell   *lc;
+
+	foreach(lc, qs->rels)
+	{
+		RelRefs    *rr = lfirst(lc);
+
+		if (rr->rti == rti)
+			return rr;
+	}
+	return NULL;
+}
+
+static RefColInfo *
+find_refcol(RelRefs *rr, AttrNumber att)
+{
+	ListCell   *lc;
+
+	if (rr == NULL)
+		return NULL;
+	foreach(lc, rr->refcols)
+	{
+		RefColInfo *ci = lfirst(lc);
+
+		if (ci->att == att)
+			return ci;
+	}
+	return NULL;
+}
+
+static Datum
+make_bytea(const char *data, int len)
+{
+	bytea	   *b = palloc(VARHDRSZ + len);
+
+	SET_VARSIZE(b, VARHDRSZ + len);
+	memcpy(VARDATA(b), data, len);
+	return PointerGetDatum(b);
+}
+
+/* the RefCol for (R.att -> T), created on first use; NULL if unusable */
+static RefCol *
+get_refcol(QState *qs, RelRefs *r, RefColInfo *ci, RelRefs *t)
+{
+	ListCell   *lc;
+	RefCol	   *rc;
+	RefDecl    *d;
+	MemoryContext old;
+	char		zero[REF_LEN] = {0};
+
+	foreach(lc, qs->cols)
+	{
+		rc = lfirst(lc);
+		if (rc->rti == r->rti && rc->trti == t->rti && rc->decl->conatt == ci->att)
+			return rc;
+	}
+
+	/* a reference with a kind column needs the kind code of T */
+	if (ci->discatt != 0 && !t->has_code)
+		return NULL;
+
+	old = MemoryContextSwitchTo(qctx);
+	d = palloc0(sizeof(RefDecl));
+	d->conrelid = r->relid;
+	d->conatt = ci->att;
+	d->reftype = BYTEAOID;
+	d->refcoll = InvalidOid;
+	d->refrelid = t->relid;
+	d->refatt = t->idatt;
+	if (ci->discatt != 0)
+	{
+		char		code[4];
+
+		code[0] = (t->code >> 24) & 0xFF;
+		code[1] = (t->code >> 16) & 0xFF;
+		code[2] = (t->code >> 8) & 0xFF;
+		code[3] = t->code & 0xFF;
+		d->has_disc = true;
+		d->discatt = ci->discatt;
+		d->disctype = BYTEAOID;
+		d->disccoll = InvalidOid;
+		d->discval = make_bytea(code, 4);
+	}
+	d->has_empty = true;
+	d->emptyval = make_bytea(zero, REF_LEN);
+
+	rc = palloc0(sizeof(RefCol));
+	rc->rti = r->rti;
+	rc->trti = t->rti;
+	rc->decl = d;
+	qs->cols = lappend(qs->cols, rc);
+	MemoryContextSwitchTo(old);
+
+	if (refsel_trace)
+		elog(NOTICE, "pg_refsel: %s.%s -> %s (rti %u -> %u)%s",
+			 get_rel_name(r->relid), get_attname(r->relid, ci->att, false),
+			 get_rel_name(t->relid), r->rti, t->rti,
+			 d->has_disc ? psprintf(", kind %s = %d", get_attname(r->relid, ci->discatt, false), t->code) : "");
+	return rc;
+}
+
+static Var *
+strip_var(Node *n)
+{
+	while (n && IsA(n, RelabelType))
+		n = (Node *) ((RelabelType *) n)->arg;
+	if (n && IsA(n, Var) && ((Var *) n)->varlevelsup == 0)
+		return (Var *) n;
+	return NULL;
+}
+
+static bool
+datum_eq(Oid typid, Oid coll, Datum a, Datum b)
+{
+	TypeCacheEntry *tc = lookup_type_cache(typid, TYPECACHE_EQ_OPR_FINFO);
+
+	if (!OidIsValid(tc->eq_opr_finfo.fn_oid))
+		return false;
+	return DatumGetBool(FunctionCall2Coll(&tc->eq_opr_finfo, coll, a, b));
+}
+
+/* estimated frequency of "rel.att = value" using the column's own stats */
+static double
+value_freq(PlannerInfo *root, RelOptInfo *rel, AttrNumber att, Oid typid,
+		   Oid coll, Datum value)
+{
+	TypeCacheEntry *tc = lookup_type_cache(typid, TYPECACHE_EQ_OPR);
+	VariableStatData vardata;
+	Var		   *var;
+	double		sel;
+
+	if (!OidIsValid(tc->eq_opr))
+		return -1;
+	var = makeVar(rel->relid, att, typid, -1, coll, 0);
+	examine_variable(root, (Node *) var, 0, &vardata);
+	sel = var_eq_const(&vardata, tc->eq_opr, coll, value, false, true, false);
+	ReleaseVariableStats(vardata);
+	return sel;
+}
+
+static double
+null_frac(PlannerInfo *root, RelOptInfo *rel, AttrNumber att, Oid typid, Oid coll)
+{
+	VariableStatData vardata;
+	Var		   *var = makeVar(rel->relid, att, typid, -1, coll, 0);
+	double		nf = 0;
+
+	examine_variable(root, (Node *) var, 0, &vardata);
+	if (HeapTupleIsValid(vardata.statsTuple))
+		nf = ((Form_pg_statistic) GETSTRUCT(vardata.statsTuple))->stanullfrac;
+	ReleaseVariableStats(vardata);
+	return nf;
+}
+
+/*
+ * Frequency of (disc = discval AND ref = emptyval).  Taken from an
+ * extended MCV covering both columns when one exists; otherwise, and for
+ * a combination missing from that MCV, assumed independent (capped by the
+ * least frequent MCV item, when there is an MCV).
+ */
+static double
+pair_empty_freq(PlannerInfo *root, RelOptInfo *rel, RefDecl *d, double fdisc)
+{
+	ListCell   *lc;
+	double		fempty;
+	double		indep;
+
+	fempty = value_freq(root, rel, d->conatt, d->reftype, d->refcoll, d->emptyval);
+	if (fempty <= 0 || fdisc <= 0)
+		return 0;
+	indep = fdisc * fempty;
+
+	foreach(lc, rel->statlist)
+	{
+		StatisticExtInfo *st = lfirst(lc);
+		MCVList    *mcv;
+		int			idisc,
+					iref;
+		double		f = 0,
+					minf = 1.0;
+		bool		found = false;
+
+		if (st->kind != STATS_EXT_MCV || st->inherit ||
+			!bms_is_member(d->discatt, st->keys) || !bms_is_member(d->conatt, st->keys))
+			continue;
+
+		idisc = bms_member_index(st->keys, d->discatt);
+		iref = bms_member_index(st->keys, d->conatt);
+		mcv = statext_mcv_load(st->statOid, false);
+		for (uint32 i = 0; i < mcv->nitems; i++)
+		{
+			MCVItem    *it = &mcv->items[i];
+
+			minf = Min(minf, it->frequency);
+			if (it->isnull[idisc] || it->isnull[iref])
+				continue;
+			if (datum_eq(d->disctype, d->disccoll, it->values[idisc], d->discval) &&
+				datum_eq(d->reftype, d->refcoll, it->values[iref], d->emptyval))
+			{
+				f += it->frequency;
+				found = true;
+			}
+		}
+		return found ? f : Min(indep, minf);
+	}
+	return indep;
+}
+
+/*
+ * Values of the discriminator restricted by "disc = const" or
+ * "disc = ANY(const array)" among rel's restriction clauses.  Returns false
+ * if there is no such restriction.
+ */
+static bool
+disc_restriction(RelOptInfo *rel, RefDecl *d, List **values, RestrictInfo **rinfo)
+{
+	TypeCacheEntry *tc = lookup_type_cache(d->disctype, TYPECACHE_EQ_OPR);
+	RegProcedure eqproc;
+	ListCell   *lc;
+
+	if (!OidIsValid(tc->eq_opr))
+		return false;
+	eqproc = get_opcode(tc->eq_opr);
+
+	foreach(lc, rel->baserestrictinfo)
+	{
+		RestrictInfo *ri = lfirst(lc);
+		Node	   *clause = (Node *) ri->clause;
+
+		if (IsA(clause, OpExpr))
+		{
+			OpExpr	   *op = (OpExpr *) clause;
+			Var		   *v;
+			Node	   *c;
+
+			if (list_length(op->args) != 2 || get_opcode(op->opno) != eqproc)
+				continue;
+			v = strip_var(linitial(op->args));
+			c = lsecond(op->args);
+			if (v == NULL)
+			{
+				v = strip_var(lsecond(op->args));
+				c = linitial(op->args);
+			}
+			if (v == NULL || v->varno != rel->relid || v->varattno != d->discatt ||
+				!IsA(c, Const) || ((Const *) c)->constisnull)
+				continue;
+			*values = list_make1(DatumGetPointer(((Const *) c)->constvalue));
+			*rinfo = ri;
+			return true;
+		}
+		else if (IsA(clause, ScalarArrayOpExpr))
+		{
+			ScalarArrayOpExpr *sa = (ScalarArrayOpExpr *) clause;
+			Var		   *v = strip_var(linitial(sa->args));
+			Node	   *c = lsecond(sa->args);
+			ArrayType  *arr;
+			Datum	   *elems;
+			bool	   *nulls;
+			int			n;
+			int16		typlen;
+			bool		typbyval;
+			char		typalign;
+
+			if (!sa->useOr || get_opcode(sa->opno) != eqproc || v == NULL ||
+				v->varno != rel->relid || v->varattno != d->discatt ||
+				!IsA(c, Const) || ((Const *) c)->constisnull)
+				continue;
+			arr = DatumGetArrayTypeP(((Const *) c)->constvalue);
+			get_typlenbyvalalign(ARR_ELEMTYPE(arr), &typlen, &typbyval, &typalign);
+			deconstruct_array(arr, ARR_ELEMTYPE(arr), typlen, typbyval, typalign,
+							  &elems, &nulls, &n);
+			*values = NIL;
+			for (int i = 0; i < n; i++)
+				if (!nulls[i])
+					*values = lappend(*values, DatumGetPointer(elems[i]));
+			*rinfo = ri;
+			return true;
+		}
+	}
+	return false;
+}
+
+/* share of rel's rows (after its restrictions) holding a non-empty ref into T */
+static double
+compute_pnz(PlannerInfo *root, RefCol *rc)
+{
+	RelOptInfo *rel = find_base_rel(root, rc->rti);
+	RefDecl    *d = rc->decl;
+	List	   *vals;
+	ListCell   *lc;
+	RestrictInfo *ri = NULL;
+	double		fdisc,
+				fde,
+				num,
+				fset;
+	bool		member = false;
+
+	if (!d->has_disc)
+	{
+		double		fe = 0;
+
+		if (d->has_empty)
+			fe = value_freq(root, rel, d->conatt, d->reftype, d->refcoll, d->emptyval);
+		if (fe < 0)
+			return -1;
+		return Max(0.0, 1.0 - null_frac(root, rel, d->conatt, d->reftype, d->refcoll) - fe);
+	}
+
+	fdisc = value_freq(root, rel, d->discatt, d->disctype, d->disccoll, d->discval);
+	if (fdisc < 0)
+		return -1;
+	fde = d->has_empty ? pair_empty_freq(root, rel, d, fdisc) : 0;
+	num = Max(0.0, fdisc - fde);
+
+	if (!disc_restriction(rel, d, &vals, &ri))
+		return num;
+
+	foreach(lc, vals)
+	{
+		if (datum_eq(d->disctype, d->disccoll, PointerGetDatum(lfirst(lc)), d->discval))
+			member = true;
+	}
+	if (!member)
+		return 0;				/* rows of other kinds cannot point into T */
+
+	/*
+	 * Divide by the selectivity the core itself gave the discriminator
+	 * clause, so that R.rows * P_nz is the number of R rows pointing into T
+	 * whatever that estimate was.
+	 */
+	fset = clause_selectivity(root, (Node *) ri, 0, JOIN_INNER, NULL);
+	if (fset <= 0)
+		return -1;
+	return Min(1.0, num / fset);
+}
+
+static double
+get_pnz(PlannerInfo *root, RefCol *rc)
+{
+	if (!rc->pnz_done)
+	{
+		rc->pnz = compute_pnz(root, rc);
+		rc->pnz_done = true;
+	}
+	return rc->pnz;
+}
+
+/* ------------------------------------------------------------------------
+ * Clause matching
+ * ------------------------------------------------------------------------
+ */
+static bool
+same_expr(Node *a, Node *b)
+{
+	Var		   *va = strip_var(a),
+			   *vb = strip_var(b);
+
+	if (va && vb)
+		return va->varno == vb->varno && va->varattno == vb->varattno;
+	return equal(a, b);
+}
+
+/*
+ * A reference column known to equal expression 'e' through an equivalence
+ * class, on a rel other than 'trti'.
+ */
+static bool
+ec_reference(PlannerInfo *root, QState *qs, Node *e, Index trti,
+			 RelRefs **r, RefColInfo **ci)
+{
+	ListCell   *lc;
+
+	foreach(lc, root->eq_classes)
+	{
+		EquivalenceClass *ec = lfirst(lc);
+		ListCell   *lc2;
+		bool		has_e = false;
+		RelRefs    *cr = NULL;
+		RefColInfo *cc = NULL;
+
+		if (ec->ec_has_volatile || ec->ec_broken)
+			continue;
+		foreach(lc2, ec->ec_members)
+		{
+			EquivalenceMember *em = lfirst(lc2);
+			Var		   *mv = strip_var((Node *) em->em_expr);
+
+			if (same_expr((Node *) em->em_expr, e))
+				has_e = true;
+			if (mv && mv->varno != trti && cc == NULL)
+			{
+				RelRefs    *rr = find_rel(qs, mv->varno);
+				RefColInfo *c = find_refcol(rr, mv->varattno);
+
+				if (c)
+				{
+					cr = rr;
+					cc = c;
+				}
+			}
+		}
+		if (has_e && cc)
+		{
+			*r = cr;
+			*ci = cc;
+			return true;
+		}
+	}
+	return false;
+}
+
+/*
+ * Find the reference behind "a = b": one side is T._idrref, the other is a
+ * reference column of R (or known equal to one).  For a join, R must be on
+ * the other side of the join from T; for a parameterized scan, the scanned
+ * rel must be R and the other side R.ref itself.
+ */
+static RefCol *
+match_clause(PlannerInfo *root, List *args, int varRelid, SpecialJoinInfo *sjinfo,
+			 bool *direct)
+{
+	QState	   *qs;
+
+	if (list_length(args) != 2 || (qs = get_qstate(root, false)) == NULL)
+		return NULL;
+
+	for (int i = 0; i < 2; i++)
+	{
+		Var		   *idvar = strip_var(list_nth(args, i));
+		Node	   *other = list_nth(args, 1 - i);
+		Var		   *ov = strip_var(other);
+		RelRefs    *t,
+				   *r = NULL;
+		RefColInfo *ci = NULL;
+		Relids		orelids;
+
+		if (idvar == NULL || (t = find_rel(qs, idvar->varno)) == NULL ||
+			t->idatt == 0 || t->idatt != idvar->varattno)
+			continue;
+
+		if (ov && ov->varno != idvar->varno)
+		{
+			r = find_rel(qs, ov->varno);
+			ci = find_refcol(r, ov->varattno);
+		}
+		*direct = (ci != NULL);
+
+		if (varRelid > 0)
+		{
+			if (ci && r->rti == (Index) varRelid)
+				return get_refcol(qs, r, ci, t);
+			continue;
+		}
+		if (sjinfo == NULL)
+			continue;
+		if (ci == NULL && !ec_reference(root, qs, other, t->rti, &r, &ci))
+			continue;
+
+		orelids = pull_varnos(root, other);
+		if (bms_is_member(t->rti, orelids))
+			continue;
+		if (bms_is_subset(orelids, sjinfo->syn_lefthand))
+		{
+			if (bms_is_member(r->rti, sjinfo->syn_lefthand) &&
+				!bms_is_member(t->rti, sjinfo->syn_lefthand))
+				return get_refcol(qs, r, ci, t);
+		}
+		else if (bms_is_subset(orelids, sjinfo->syn_righthand))
+		{
+			if (bms_is_member(r->rti, sjinfo->syn_righthand) &&
+				!bms_is_member(t->rti, sjinfo->syn_righthand))
+				return get_refcol(qs, r, ci, t);
+		}
+	}
+	return NULL;
+}
+
+/* ------------------------------------------------------------------------
+ * Estimators
+ * ------------------------------------------------------------------------
+ */
+PG_FUNCTION_INFO_V1(refsel_restrict);
+Datum
+refsel_restrict(PG_FUNCTION_ARGS)
+{
+	PlannerInfo *root = (PlannerInfo *) PG_GETARG_POINTER(0);
+	Oid			opr = PG_GETARG_OID(1);
+	List	   *args = (List *) PG_GETARG_POINTER(2);
+	int			varRelid = PG_GETARG_INT32(3);
+	OprEntry   *oe;
+
+	if (refsel_enabled && varRelid > 0 && planner_depth > 0)
+	{
+		bool		direct;
+		RefCol	   *rc = match_clause(root, args, varRelid, NULL, &direct);
+
+		if (rc)
+		{
+			double		pnz = get_pnz(root, rc);
+			RelOptInfo *trel = find_base_rel(root, rc->trti);
+
+			if (pnz >= 0)
+			{
+				double		sel = pnz / Max(trel->tuples, 1.0);
+
+				CLAMP_PROBABILITY(sel);
+				if (refsel_trace)
+					elog(NOTICE, "pg_refsel restrict: rti %u -> %u, P_nz=%.4f, T.tuples=%.0f, sel=%g",
+						 rc->rti, rc->trti, pnz, trel->tuples, sel);
+				PG_RETURN_FLOAT8(sel);
+			}
+		}
+	}
+
+	ensure_cache();
+	oe = find_opr(opr);
+	if (oe == NULL)
+		return DirectFunctionCall4Coll(eqsel, PG_GET_COLLATION(), PG_GETARG_DATUM(0),
+									   PG_GETARG_DATUM(1), PG_GETARG_DATUM(2), PG_GETARG_DATUM(3));
+	if (!OidIsValid(oe->oldrest))
+		PG_RETURN_FLOAT8(0.5);
+	return OidFunctionCall4Coll(oe->oldrest, PG_GET_COLLATION(), PG_GETARG_DATUM(0),
+								PG_GETARG_DATUM(1), PG_GETARG_DATUM(2), PG_GETARG_DATUM(3));
+}
+
+PG_FUNCTION_INFO_V1(refsel_join);
+Datum
+refsel_join(PG_FUNCTION_ARGS)
+{
+	PlannerInfo *root = (PlannerInfo *) PG_GETARG_POINTER(0);
+	Oid			opr = PG_GETARG_OID(1);
+	List	   *args = (List *) PG_GETARG_POINTER(2);
+	JoinType	jointype = (JoinType) PG_GETARG_INT16(3);
+	SpecialJoinInfo *sjinfo = (SpecialJoinInfo *) PG_GETARG_POINTER(4);
+	OprEntry   *oe;
+
+	if (refsel_enabled && planner_depth > 0 && sjinfo != NULL)
+	{
+		bool		direct = false;
+		RefCol	   *rc = match_clause(root, args, 0, sjinfo, &direct);
+
+		if (rc)
+		{
+			/*
+			 * Matched through an equivalence class: the clause compares T.id
+			 * with another member that R.ref has already been equated to
+			 * below this join, so the R rows reaching here have passed that
+			 * equality and their emptiness is no longer known.  Fall back to
+			 * plain FK semantics, as the core does for EC-matched keys.
+			 */
+			double		pnz = direct ? get_pnz(root, rc) : 1.0;
+			RelOptInfo *trel = find_base_rel(root, rc->trti);
+			double		sel = -1;
+
+			if (pnz >= 0)
+			{
+				switch (jointype)
+				{
+					case JOIN_INNER:
+					case JOIN_LEFT:
+					case JOIN_FULL:
+						sel = pnz / Max(trel->tuples, 1.0);
+						break;
+					case JOIN_SEMI:
+					case JOIN_ANTI:
+						/* R outside, exactly T inside: FK semantics */
+						if (bms_is_member(rc->rti, sjinfo->syn_lefthand) &&
+							bms_membership(sjinfo->syn_righthand) == BMS_SINGLETON &&
+							bms_is_member(rc->trti, sjinfo->syn_righthand))
+							sel = pnz * trel->rows / Max(trel->tuples, 1.0);
+						break;
+					default:
+						break;
+				}
+			}
+			if (sel >= 0)
+			{
+				CLAMP_PROBABILITY(sel);
+				if (refsel_trace)
+					elog(NOTICE, "pg_refsel join(%d): rti %u -> %u, P_nz=%.4f, T.rows=%.0f, T.tuples=%.0f, sel=%g",
+						 (int) jointype, rc->rti, rc->trti, pnz, trel->rows, trel->tuples, sel);
+				PG_RETURN_FLOAT8(sel);
+			}
+		}
+	}
+
+	ensure_cache();
+	oe = find_opr(opr);
+	if (oe == NULL)
+		return DirectFunctionCall5Coll(eqjoinsel, PG_GET_COLLATION(), PG_GETARG_DATUM(0),
+									   PG_GETARG_DATUM(1), PG_GETARG_DATUM(2),
+									   PG_GETARG_DATUM(3), PG_GETARG_DATUM(4));
+	if (!OidIsValid(oe->oldjoin))
+		PG_RETURN_FLOAT8(0.5);
+	return OidFunctionCall5Coll(oe->oldjoin, PG_GET_COLLATION(), PG_GETARG_DATUM(0),
+								PG_GETARG_DATUM(1), PG_GETARG_DATUM(2),
+								PG_GETARG_DATUM(3), PG_GETARG_DATUM(4));
+}
+
+/* statement trigger on the configuration tables: tell every backend */
+PG_FUNCTION_INFO_V1(refsel_invalidate);
+Datum
+refsel_invalidate(PG_FUNCTION_ARGS)
+{
+	TriggerData *trigdata = (TriggerData *) fcinfo->context;
+
+	if (!CALLED_AS_TRIGGER(fcinfo))
+		elog(ERROR, "refsel_invalidate: not called by trigger manager");
+	CacheInvalidateRelcacheByRelid(RelationGetRelid(trigdata->tg_relation));
+	return PointerGetDatum(NULL);
+}
+
+void
+_PG_init(void)
+{
+	DefineCustomBoolVariable("pg_refsel.enabled",
+							 "Use declared references in selectivity estimation.",
+							 NULL, &refsel_enabled, true, PGC_USERSET, 0,
+							 NULL, NULL, NULL);
+	DefineCustomBoolVariable("pg_refsel.trace",
+							 "Report every decision and estimate as a NOTICE.",
+							 NULL, &refsel_trace, false, PGC_USERSET, 0,
+							 NULL, NULL, NULL);
+	MarkGUCPrefixReserved("pg_refsel");
+
+	CacheRegisterRelcacheCallback(invalidate_cache, (Datum) 0);
+
+	prev_planner_hook = planner_hook;
+	planner_hook = refsel_planner;
+	prev_get_relation_info_hook = get_relation_info_hook;
+	get_relation_info_hook = refsel_get_relation_info;
+}

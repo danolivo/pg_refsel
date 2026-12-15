@@ -1,0 +1,6 @@
+# pg_refsel extension
+comment = 'Selectivity of reference = id clauses for references not declared as foreign keys'
+default_version = '0.1'
+module_pathname = '$libdir/pg_refsel'
+relocatable = false
+superuser = true
