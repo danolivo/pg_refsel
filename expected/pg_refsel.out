@@ -208,6 +208,40 @@ SELECT ec_est() AS ec_on;
      8
 (1 row)
 
+-- targets in a separated configuration and after restructuring
+CREATE TABLE _document4 (_fld1 numeric, _idrref bytea);		-- UNIQUE (separator, id)
+INSERT INTO _document4 SELECT 0, ref(200000 + i) FROM generate_series(1, 20) i;
+CREATE UNIQUE INDEX ON _document4 (_fld1, _idrref);
+CREATE TABLE _document5x1 (_idrref bytea PRIMARY KEY);		-- restructured: kind 5
+INSERT INTO _document5x1 SELECT ref(300000 + i) FROM generate_series(1, 20) i;
+CREATE TABLE _document6 (_fld1 numeric, _idrref bytea);		-- two separator values: not a target
+INSERT INTO _document6 SELECT i % 2, ref(400000 + i) FROM generate_series(1, 20) i;
+CREATE UNIQUE INDEX ON _document6 (_fld1, _idrref);
+CREATE TABLE _accumrg20 (_recordertref bytea, _recorderrref bytea);
+INSERT INTO _accumrg20 SELECT code(4), ref(200001 + i % 20) FROM generate_series(1, 2000) i;
+INSERT INTO _accumrg20 SELECT code(4), ref(0) FROM generate_series(1, 2000) i;
+INSERT INTO _accumrg20 SELECT code(5), ref(300001 + i % 20) FROM generate_series(1, 2000) i;
+INSERT INTO _accumrg20 SELECT code(6), ref(400001 + i % 20) FROM generate_series(1, 2000) i;
+CREATE STATISTICS _accumrg20_rec (mcv) ON _recordertref, _recorderrref FROM _accumrg20;
+ANALYZE _document4, _document5x1, _document6, _accumrg20;
+INSERT INTO q VALUES
+ (15, 'separated target: UNIQUE (_fld1, _idrref)',
+	$$SELECT 1 FROM _document4 d JOIN _accumrg20 r ON r._recordertref = '\x00000004' AND r._recorderrref = d._idrref$$),
+ (16, 'NOT EXISTS against the separated target',
+	$$SELECT 1 FROM _accumrg20 r WHERE r._recordertref = '\x00000004' AND NOT EXISTS (SELECT 1 FROM _document4 d WHERE d._idrref = r._recorderrref)$$),
+ (17, 'restructured target _document5x1',
+	$$SELECT 1 FROM _document5x1 d JOIN _accumrg20 r ON r._recordertref = '\x00000005' AND r._recorderrref = d._idrref$$),
+ (18, 'separator with two values (must not change)',
+	$$SELECT 1 FROM _document6 d JOIN _accumrg20 r ON r._recordertref = '\x00000006' AND r._recorderrref = d._idrref$$);
+SELECT * FROM report() WHERE id >= 15;
+ id |                    descr                    | actual | est_off | est_on 
+----+---------------------------------------------+--------+---------+--------
+ 15 | separated target: UNIQUE (_fld1, _idrref)   |   2000 |    1311 |   2000
+ 16 | NOT EXISTS against the separated target     |   2000 |    2689 |   2000
+ 17 | restructured target _document5x1            |   2000 |     656 |   1900
+ 18 | separator with two values (must not change) |   2000 |     656 |    656
+(4 rows)
+
 -- what the planner decided
 SET pg_refsel.trace = on;
 EXPLAIN (COSTS OFF) SELECT 1 FROM _document1 d JOIN _accumrg10 r ON r._recorderrref = d._idrref;

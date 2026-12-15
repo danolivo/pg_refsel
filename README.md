@@ -30,9 +30,9 @@ case.
 | | rule |
 |---|---|
 | reference | `bytea` column whose name ends in `rref`, except `_idrref`: `_fld123rref`, `_recorderrref`, `_fld45_rrref`, `_document7_idrref` |
-| target id | `bytea` column named `_idrref` with a unique single-column index |
+| target id | `bytea` column named `_idrref` with a unique index on it, alone or together with columns that hold a single value according to their statistics (data-area separators: `UNIQUE (_fld123, _idrref)`) |
 | kind column | for `<x>_rrref` the column `<x>_rtref`; for `<x>rref` the column `<x>tref` (`_recordertref`), if it exists |
-| kind value of a target | `N` of the target's table name `_<word><N>` as a 4-byte big-endian integer: `_document1208` → `\x000004b8` |
+| kind value of a target | `N` of the target's table name `_<word><N>`, or `_<word><N>x<M>` after a restructuring, as a 4-byte big-endian integer: `_document1208` → `\x000004b8` |
 | empty reference | 16 zero bytes |
 
 The target of a reference is not looked up anywhere: it is the table on the
@@ -102,7 +102,9 @@ of kind 2):
 | rows per probe of the inner index scan (`with_restrict`) | 100 | 1 | 100 |
 
 Clauses with a constant (`ref = <empty>`), reference = reference, and targets
-without a unique index keep their usual estimates.
+without a unique index keep their usual estimates. A target whose unique index
+also contains a separator column with more than one value is not treated as a
+target either.
 
 ## Installation
 

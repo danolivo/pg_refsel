@@ -9,12 +9,14 @@
  *
  *	 reference	 a bytea column whose name ends in "rref" and is not "_idrref"
  *				 (_fld123rref, _recorderrref, _fld45_rrref, _document7_idrref);
- *	 target id	 a bytea column named "_idrref" with a unique single-column
- *				 index on it;
+ *	 target id	 a bytea column named "_idrref" with a unique index on it,
+ *				 alone or with columns that hold a single value (data-area
+ *				 separators);
  *	 kind		 for a reference "<x>_rrref" the column "<x>_rtref", for
  *				 "<x>rref" the column "<x>tref" (_recordertref), if it exists;
- *				 the kind value that means table "_<word><N>" is N as a 4-byte
- *				 big-endian integer;
+ *				 the kind value that means table "_<word><N>" (or a
+ *				 restructured "_<word><N>x<M>") is N as a 4-byte big-endian
+ *				 integer;
  *	 empty		 16 zero bytes: "no object".
  *
  * The target of a reference is not looked up anywhere: it is the table on
@@ -53,6 +55,7 @@
 #include "access/table.h"
 #include "catalog/namespace.h"
 #include "catalog/pg_type_d.h"
+#include "catalog/pg_statistic.h"
 #include "catalog/pg_statistic_ext.h"
 #include "commands/extension.h"
 #include "commands/trigger.h"
@@ -74,6 +77,7 @@
 #include "utils/memutils.h"
 #include "utils/rel.h"
 #include "utils/selfuncs.h"
+#include "utils/syscache.h"
 #include "utils/typcache.h"
 
 PG_MODULE_MAGIC_EXT(.name = "pg_refsel", .version = "0.1");
@@ -365,24 +369,69 @@ table_code(const char *relname, int32 *code)
 		return false;
 	errno = 0;
 	n = strtol(p, &end, 10);
-	if (*end != '\0' || errno != 0 || n < 0 || n > PG_INT32_MAX)
+	if (errno != 0 || n < 0 || n > PG_INT32_MAX)
+		return false;
+	/* a restructured table keeps its number and gets a suffix: _document12x1 */
+	if (*end == 'x' && isdigit((unsigned char) end[1]))
+	{
+		end++;
+		while (isdigit((unsigned char) *end))
+			end++;
+	}
+	if (*end != '\0')
 		return false;
 	*code = (int32) n;
 	return true;
 }
 
-/* is there a unique, unconditional single-column index on att? */
+/* does the column hold a single value, according to its statistics? */
 static bool
-unique_on(RelOptInfo *rel, AttrNumber att)
+constant_column(Oid relid, AttrNumber att)
+{
+	HeapTuple	tup;
+	bool		result = false;
+
+	tup = SearchSysCache3(STATRELATTINH, ObjectIdGetDatum(relid),
+						  Int16GetDatum(att), BoolGetDatum(false));
+	if (HeapTupleIsValid(tup))
+	{
+		Form_pg_statistic st = (Form_pg_statistic) GETSTRUCT(tup);
+
+		result = (st->stadistinct == 1.0 && st->stanullfrac == 0.0);
+		ReleaseSysCache(tup);
+	}
+	return result;
+}
+
+/*
+ * Is att unique?  A unique, unconditional, immediate index must consist of
+ * att and, possibly, columns that hold a single value according to their
+ * statistics.  The second form is what 1C builds when the configuration
+ * separates data areas: UNIQUE (_fld<N>, _idrref) with one separator value.
+ */
+static bool
+unique_on(RelOptInfo *rel, Oid relid, AttrNumber att)
 {
 	ListCell   *lc;
 
 	foreach(lc, rel->indexlist)
 	{
 		IndexOptInfo *ix = lfirst(lc);
+		bool		has = false,
+					ok = true;
 
-		if (ix->unique && ix->immediate && ix->nkeycolumns == 1 &&
-			ix->indexkeys[0] == att && ix->indpred == NIL)
+		if (!ix->unique || !ix->immediate || ix->indpred != NIL)
+			continue;
+		for (int k = 0; k < ix->nkeycolumns && ok; k++)
+		{
+			AttrNumber	key = ix->indexkeys[k];
+
+			if (key == att)
+				has = true;
+			else if (key <= 0 || !constant_column(relid, key))
+				ok = false;
+		}
+		if (has && ok)
 			return true;
 	}
 	return false;
@@ -421,7 +470,7 @@ refsel_get_relation_info(PlannerInfo *root, Oid relationObjectId,
 			continue;
 		if (pg_strcasecmp(name, ID_COLUMN) == 0)
 		{
-			if (unique_on(rel, a->attnum))
+			if (unique_on(rel, relationObjectId, a->attnum))
 				rr->idatt = a->attnum;
 		}
 		else if (ends_with(name, REF_SUFFIX))
