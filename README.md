@@ -32,13 +32,16 @@ case.
 | reference | `bytea` column whose name ends in `rref`, except `_idrref`: `_fld123rref`, `_recorderrref`, `_fld45_rrref`, `_document7_idrref` |
 | target id | `bytea` column named `_idrref` with a unique index on it, alone or together with columns that hold a single value according to their statistics (data-area separators: `UNIQUE (_fld123, _idrref)`) |
 | kind column | for `<x>_rrref` the column `<x>_rtref`; for `<x>rref` the column `<x>tref` (`_recordertref`), if it exists |
+| type column | for `<x>_rrref` the `bytea` column `<x>_type`, if it exists (the type byte of a composite field) |
 | kind value of a target | `N` of the target's table name `_<word><N>`, or `_<word><N>x<M>` after a restructuring, as a 4-byte big-endian integer: `_document1208` → `\x000004b8` |
 | empty reference | 16 zero bytes |
 
 The target of a reference is not looked up anywhere: it is the table on the
 other side of the clause. A clause is handled when one side is a recognised
-reference of relation R and the other is the target id of another relation T.
-Everything else goes to the operator's original estimators.
+reference of relation R and the other is the target id of another relation T,
+or when it compares kind or type columns whose references are equated (see
+"Implied kind clauses" below). Everything else goes to the operator's original
+estimators.
 
 The kind-value rule is an assumption about 1C's naming. Check it on your
 database before relying on it: the kinds a register's recorder actually holds
@@ -82,6 +85,35 @@ this join, and `P_nz` is taken as 1, as the core does for an FK.
 
 `P_nz` is computed once per (R, column, T) per query.
 
+## Implied kind clauses
+
+1C compares a reference with its kind and type columns together: a join of
+two registers on their recorders is `A._recordertref = B._recordertref AND
+A._recorderrref = B._recorderrref`, a join on a composite field adds
+`A.<x>_type = B.<y>_type`, and a lookup of one object is `<x>_rtref = c1 AND
+<x>_rrref = c2`. A non-empty reference identifies its object and so its kind,
+but the planner multiplies in the selectivity of the kind clause as if it were
+independent.
+
+| clause | condition | selectivity |
+|---|---|---|
+| `A.kind = B.kind` | `A.ref = B.ref` in an equivalence class or an outer join clause | `(1 - w) + w * s` |
+| `A.type = B.type` | in addition, `A.kind = B.kind` is equated | 1 |
+| `A.kind = c`, `A.type = c` | a restriction `A.ref = c2` with a non-empty `c2` | 1 |
+
+Here `w = f(A.ref = empty) * f(B.ref = empty) / sel(A.ref = B.ref)` is the
+share of reference matches that are two empty references, whose kinds need
+not agree: an empty reference of a given kind keeps that kind, while an
+undefined or primitive value of a composite field has a zero reference and a
+zero kind. `s` is the probability that two empty values have the same kind:
+from extended MCVs on (kind, reference) of both sides when they exist, the
+original estimate of the kind clause otherwise. With equal kinds two empty
+values are taken to have the same type, which is not true for a primitive
+value against an undefined one.
+
+The rule is an assumption about the data: a reference value belongs to one
+kind. It holds for 1C object identifiers.
+
 ## Example
 
 From the regression test (synthetic register, 25 000 rows: 50 documents of
@@ -100,6 +132,11 @@ of kind 2):
 | `NOT EXISTS` on that field | 5 000 | 1 | 5 000 |
 | composite field, 10 % kind 2, the rest undefined | 2 500 | 25 000 | 2 496 |
 | rows per probe of the inner index scan (`with_restrict`) | 100 | 1 | 100 |
+| recorder = recorder, kind and reference | 68 400 | 22 800 | 68 310 |
+| composite = composite (type, kind, reference), MCVs on (kind, reference) | 1 720 000 | 517 135 | 1 720 000 |
+| the same without those MCVs | 1 720 000 | 517 135 | 1 044 561 |
+| kind and reference against constants | 400 | 69 | 400 |
+| rows per probe of an index scan on (kind, reference) | 5 | 2 | 5 |
 
 Clauses with a constant (`ref = <empty>`), reference = reference, and targets
 without a unique index keep their usual estimates. A target whose unique index
@@ -164,9 +201,13 @@ off per session, and you can re-attach in the other mode at any time.
 - Skew inside a kind is not modelled: the estimate is the average per target
   row. A few heavy documents among many light ones still need statistics on
   values (MCV matching), which this extension does not do.
-- A join on the pair (kind, reference) without a constant, for example a
-  register joined to a temporary table of keys, still multiplies the kind
-  equality in as if it were independent of the reference.
+- The core estimates `A.ref = B.ref` from the columns' statistics, without
+  the relations' restrictions. When a restriction removes the empty
+  references, that estimate still counts the matches between them, and the
+  implied kind clause does not correct it.
+- A kind restricted by a constant that the planner propagates through an
+  equivalence class (`A.kind = c AND A.kind = B.kind AND A.ref = B.ref`)
+  becomes a restriction `B.kind = c` and is not treated as implied.
 - Dangling references (to deleted objects) are counted as having a partner.
 - Inheritance and partitioning are ignored.
 

@@ -169,6 +169,100 @@ INSERT INTO q VALUES
 	$$SELECT 1 FROM _document6 d JOIN _accumrg20 r ON r._recordertref = '\x00000006' AND r._recorderrref = d._idrref$$);
 SELECT * FROM report() WHERE id >= 15;
 
+-- implied kind clauses: a reference and its kind travel together
+CREATE TABLE _inforg30 (_fld31_type bytea, _fld31_rtref bytea, _fld31_rrref bytea,
+	_recordertref bytea, _recorderrref bytea, _n int);
+INSERT INTO _inforg30 SELECT '\x08', code(1 + i % 3),
+	ref(CASE i % 3 WHEN 0 THEN 1 + i % 200 WHEN 1 THEN 1001 + i % 200 ELSE 2001 + i % 5 END),
+	code(10 + i % 500 % 3), ref(50000 + i % 500), i
+	FROM generate_series(1, 6000) i;			-- three kinds, the third one heavy
+INSERT INTO _inforg30 SELECT '\x01', code(0), ref(0), code(10 + i % 500 % 3), ref(50000 + i % 500), i
+	FROM generate_series(1, 2000) i;			-- undefined
+INSERT INTO _inforg30 SELECT '\x08', code(2), ref(0), code(10 + i % 500 % 3), ref(50000 + i % 500), i
+	FROM generate_series(1, 1000) i;			-- empty references of kind 2
+CREATE TABLE _inforg32 (_fld33_type bytea, _fld33_rtref bytea, _fld33_rrref bytea,
+	_recordertref bytea, _recorderrref bytea);
+INSERT INTO _inforg32 SELECT '\x08', code(1 + i % 3),
+	ref(CASE i % 3 WHEN 0 THEN 1 + i % 200 WHEN 1 THEN 1001 + i % 200 ELSE 2001 + i % 5 END),
+	code(10 + i % 500 % 3), ref(50000 + i % 500)
+	FROM generate_series(1, 3000) i;
+INSERT INTO _inforg32 SELECT '\x01', code(0), ref(0), code(10 + i % 500 % 3), ref(50000 + i % 500)
+	FROM generate_series(1, 500) i;
+INSERT INTO _inforg32 SELECT '\x08', code(2), ref(0), code(10 + i % 500 % 3), ref(50000 + i % 500)
+	FROM generate_series(1, 300) i;
+ANALYZE _inforg30, _inforg32;
+
+CREATE FUNCTION top_rows(q text) RETURNS float8 LANGUAGE plpgsql AS $$
+DECLARE p jsonb;
+BEGIN
+	EXECUTE 'EXPLAIN (FORMAT JSON) ' || q INTO p;
+	RETURN (p->0->'Plan'->>'Plan Rows')::float8;
+END $$;
+CREATE TABLE q2 (id int, descr text, sql text);
+INSERT INTO q2 VALUES
+ (21, 'composite = composite: _TYPE, _RTRef, _RRRef',
+	$$SELECT 1 FROM _inforg30 a JOIN _inforg32 b ON a._fld31_type = b._fld33_type AND a._fld31_rtref = b._fld33_rtref AND a._fld31_rrref = b._fld33_rrref$$),
+ (22, 'composite = composite, non-empty only (the core''s estimate of the reference clause ignores the restriction)',
+	$$SELECT 1 FROM _inforg30 a JOIN _inforg32 b ON a._fld31_type = b._fld33_type AND a._fld31_rtref = b._fld33_rtref AND a._fld31_rrref = b._fld33_rrref WHERE a._fld31_rrref <> '\x00000000000000000000000000000000'$$),
+ (23, 'recorder = recorder',
+	$$SELECT 1 FROM _inforg30 a JOIN _inforg32 b ON a._recordertref = b._recordertref AND a._recorderrref = b._recorderrref$$),
+ (24, 'LEFT JOIN on the composite',
+	$$SELECT 1 FROM _inforg30 a LEFT JOIN _inforg32 b ON a._fld31_rtref = b._fld33_rtref AND a._fld31_rrref = b._fld33_rrref WHERE b._fld33_type IS NULL$$),
+ (25, 'EXISTS on the composite',
+	$$SELECT 1 FROM _inforg30 a WHERE EXISTS (SELECT 1 FROM _inforg32 b WHERE a._fld31_type = b._fld33_type AND a._fld31_rtref = b._fld33_rtref AND a._fld31_rrref = b._fld33_rrref) AND a._fld31_rrref <> '\x00000000000000000000000000000000'$$),
+ (26, 'kinds without the reference (must not change)',
+	$$SELECT 1 FROM _inforg30 a JOIN _inforg32 b ON a._fld31_rtref = b._fld33_rtref WHERE a._n < 300$$),
+ (27, 'kind and reference against constants',
+	$$SELECT 1 FROM _inforg30 WHERE _fld31_type = '\x08' AND _fld31_rtref = '\x00000003' AND _fld31_rrref = '\x000000000000000000000000000007d1'$$),
+ (28, 'kind and empty reference (must not change)',
+	$$SELECT 1 FROM _inforg30 WHERE _fld31_rtref = '\x00000002' AND _fld31_rrref = '\x00000000000000000000000000000000'$$);
+CREATE FUNCTION report2() RETURNS TABLE (id int, descr text, actual bigint, est_off float8, est_on float8)
+LANGUAGE plpgsql AS $$
+DECLARE r record; n bigint;
+BEGIN
+	FOR r IN SELECT * FROM q2 ORDER BY q2.id LOOP
+		EXECUTE 'SELECT count(*) FROM (' || r.sql || ') s' INTO n;
+		SET LOCAL pg_refsel.enabled = off;
+		est_off := top_rows(r.sql);
+		SET LOCAL pg_refsel.enabled = on;
+		est_on := top_rows(r.sql);
+		id := r.id; descr := r.descr; actual := n;
+		RETURN NEXT;
+	END LOOP;
+END $$;
+SELECT * FROM report2();
+-- the same with extended MCVs on (kind, reference): the kinds of two empty references
+CREATE STATISTICS _inforg30_f31 (mcv) ON _fld31_type, _fld31_rrref FROM _inforg30;
+CREATE STATISTICS _inforg32_f33 (mcv) ON _fld33_type, _fld33_rrref FROM _inforg32;
+CREATE STATISTICS _inforg30_f31k (mcv) ON _fld31_rtref, _fld31_rrref FROM _inforg30;
+CREATE STATISTICS _inforg32_f33k (mcv) ON _fld33_rtref, _fld33_rrref FROM _inforg32;
+ANALYZE _inforg30, _inforg32;
+SELECT * FROM report2() WHERE id IN (21, 23, 24);
+
+-- parameterized scan: rows per probe of an index scan on the composite
+CREATE INDEX ON _inforg32 (_fld33_rtref, _fld33_rrref);
+ANALYZE _inforg32;
+CREATE FUNCTION probe2() RETURNS float8 LANGUAGE plpgsql AS $$
+DECLARE p jsonb; r float8;
+BEGIN
+	SET LOCAL enable_hashjoin = off;
+	SET LOCAL enable_mergejoin = off;
+	SET LOCAL enable_seqscan = off;
+	SET LOCAL enable_bitmapscan = off;
+	EXECUTE $q$EXPLAIN (FORMAT JSON) SELECT 1 FROM _inforg30 a JOIN _inforg32 b ON a._fld31_rtref = b._fld33_rtref AND a._fld31_rrref = b._fld33_rrref WHERE a._n = 3 AND a._fld31_rrref <> '\x00000000000000000000000000000000'$q$ INTO p;
+	SELECT (n->>'Plan Rows')::float8 INTO r FROM jsonb_path_query(p, 'lax $.**') n
+	 WHERE n ? 'Node Type' AND n->>'Relation Name' = '_inforg32' LIMIT 1;
+	RETURN r;
+END $$;
+SET pg_refsel.enabled = off;
+SELECT probe2() AS probe_off;		-- actual: 5 (a constant on a's kind would be propagated to b)
+SET pg_refsel.enabled = on;
+SELECT probe2() AS probe_on;
+DROP INDEX _inforg32__fld33_rtref__fld33_rrref_idx;
+SET pg_refsel.trace = on;
+EXPLAIN (COSTS OFF) SELECT 1 FROM _inforg30 a JOIN _inforg32 b ON a._fld31_type = b._fld33_type AND a._fld31_rtref = b._fld33_rtref AND a._fld31_rrref = b._fld33_rrref;
+RESET pg_refsel.trace;
+
 -- what the planner decided
 SET pg_refsel.trace = on;
 EXPLAIN (COSTS OFF) SELECT 1 FROM _document1 d JOIN _accumrg10 r ON r._recorderrref = d._idrref;

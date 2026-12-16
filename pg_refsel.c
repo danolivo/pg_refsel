@@ -95,6 +95,7 @@ static get_relation_info_hook_type prev_get_relation_info_hook = NULL;
 #define KIND_SUFFIX		"tref"
 #define CREF_SUFFIX		"_rrref"
 #define CKIND_SUFFIX	"_rtref"
+#define TYPE_SUFFIX		"_type"
 #define ID_COLUMN		"_idrref"
 #define REF_LEN			16
 
@@ -212,6 +213,7 @@ typedef struct RefColInfo
 {
 	AttrNumber	att;
 	AttrNumber	discatt;		/* 0 if the reference has a single kind */
+	AttrNumber	typeatt;		/* "<x>_type" of a composite "<x>_rrref", or 0 */
 } RefColInfo;
 
 /* classification of one base relation */
@@ -353,6 +355,24 @@ kind_column(Relation rel, const char *name)
 	return att;
 }
 
+/* the "<x>_type" column of a composite reference "<x>_rrref", or 0 */
+static AttrNumber
+type_column(Relation rel, const char *name)
+{
+	char		buf[NAMEDATALEN];
+	size_t		len = strlen(name);
+	AttrNumber	att;
+
+	if (!ends_with(name, CREF_SUFFIX))
+		return 0;
+	snprintf(buf, sizeof(buf), "%.*s%s", (int) (len - strlen(CREF_SUFFIX)), name, TYPE_SUFFIX);
+	att = get_attnum(RelationGetRelid(rel), buf);
+	if (att == InvalidAttrNumber ||
+		TupleDescAttr(RelationGetDescr(rel), att - 1)->atttypid != BYTEAOID)
+		return 0;
+	return att;
+}
+
 /* N from a table name "_<letters><N>"; false if the name has another shape */
 static bool
 table_code(const char *relname, int32 *code)
@@ -479,6 +499,7 @@ refsel_get_relation_info(PlannerInfo *root, Oid relationObjectId,
 
 			ci->att = a->attnum;
 			ci->discatt = kind_column(r, name);
+			ci->typeatt = type_column(r, name);
 			rr->refcols = lappend(rr->refcols, ci);
 		}
 	}
@@ -979,6 +1000,426 @@ match_clause(PlannerInfo *root, List *args, int varRelid, SpecialJoinInfo *sjinf
 }
 
 /* ------------------------------------------------------------------------
+ * Kind clauses implied by reference equality
+ *
+ * A reference and its kind travel together: "<x>tref"/"<x>rref" (the
+ * recorder), "<x>_type"/"<x>_rtref"/"<x>_rrref" (a composite field).  1C
+ * compares such fields column by column, so a join on two references comes
+ * with "A.kind = B.kind" (and "A._type = B._type") next to "A.ref = B.ref",
+ * and a lookup of one object with "kind = c1 AND ref = c2".  A non-empty
+ * reference identifies its object, and so its kind; the core multiplies the
+ * selectivities anyway and underestimates by the selectivity of the kind
+ * clause.
+ *
+ * For "A.k = B.k" whose references A.x and B.x are equated by an
+ * equivalence class or by an outer join clause, the selectivity of the kind clause
+ * given that equality is
+ *	   (1 - w) + w * s_k,	  w = f_empty(A.x) * f_empty(B.x) / sel(A.x = B.x),
+ * where w is the share of matches between two empty references (whose
+ * kinds do not have to agree: an empty reference of a given type keeps its
+ * kind, an undefined or primitive composite value has a zero reference) and
+ * s_k is the probability that the kinds of two empty references agree: from
+ * extended MCVs on (kind, reference) of both sides when they exist, the
+ * original estimate of the kind clause otherwise.  For "A.k = c" with a
+ * restriction "A.x = c2" on a non-empty c2 the kind clause is implied: 1.
+ * ------------------------------------------------------------------------
+ */
+
+/* the reference whose kind or type column is 'att', or NULL */
+static RefColInfo *
+find_kindcol(RelRefs *rr, AttrNumber att, bool *is_type)
+{
+	ListCell   *lc;
+
+	if (rr == NULL || att <= 0)
+		return NULL;
+	foreach(lc, rr->refcols)
+	{
+		RefColInfo *ci = lfirst(lc);
+
+		if (ci->discatt == att || ci->typeatt == att)
+		{
+			*is_type = (ci->typeatt == att);
+			return ci;
+		}
+	}
+	return NULL;
+}
+
+/* is there an equivalence class holding both rel1.att1 and rel2.att2? */
+static bool
+ec_has_pair(PlannerInfo *root, Index rel1, AttrNumber att1, Index rel2, AttrNumber att2)
+{
+	ListCell   *lc;
+
+	foreach(lc, root->eq_classes)
+	{
+		EquivalenceClass *ec = lfirst(lc);
+		ListCell   *lc2;
+		bool		has1 = false,
+					has2 = false;
+
+		if (ec->ec_has_volatile || ec->ec_broken)
+			continue;
+		foreach(lc2, ec->ec_members)
+		{
+			EquivalenceMember *em = lfirst(lc2);
+			Var		   *v = strip_var((Node *) em->em_expr);
+
+			if (v == NULL)
+				continue;
+			if (v->varno == rel1 && v->varattno == att1)
+				has1 = true;
+			if (v->varno == rel2 && v->varattno == att2)
+				has2 = true;
+		}
+		if (has1 && has2)
+			return true;
+	}
+	return false;
+}
+
+/*
+ * Is "rel1.att1 = rel2.att2" among the join clauses of rel1?  Outer join
+ * clauses do not form equivalence classes and are found here.
+ */
+static bool
+joininfo_has_pair(RelOptInfo *rel1, AttrNumber att1, Index rel2, AttrNumber att2, Oid opr)
+{
+	RegProcedure eqproc = get_opcode(opr);
+	ListCell   *lc;
+
+	foreach(lc, rel1->joininfo)
+	{
+		RestrictInfo *ri = lfirst(lc);
+		OpExpr	   *op = (OpExpr *) ri->clause;
+		Var		   *l,
+				   *r;
+
+		if (!IsA(op, OpExpr) || list_length(op->args) != 2 ||
+			get_opcode(op->opno) != eqproc)
+			continue;
+		l = strip_var(linitial(op->args));
+		r = strip_var(lsecond(op->args));
+		if (l == NULL || r == NULL)
+			continue;
+		if ((l->varno == rel1->relid && l->varattno == att1 && r->varno == rel2 && r->varattno == att2) ||
+			(r->varno == rel1->relid && r->varattno == att1 && l->varno == rel2 && l->varattno == att2))
+			return true;
+	}
+	return false;
+}
+
+/*
+ * The constant of a restriction "rel.att = const" on rel, if any.  Returns
+ * false when there is none.
+ */
+static bool
+const_restriction(RelOptInfo *rel, AttrNumber att, Oid opr, Datum *value)
+{
+	RegProcedure eqproc = get_opcode(opr);
+	ListCell   *lc;
+
+	foreach(lc, rel->baserestrictinfo)
+	{
+		RestrictInfo *ri = lfirst(lc);
+		OpExpr	   *op = (OpExpr *) ri->clause;
+		Var		   *v;
+		Node	   *c;
+
+		if (!IsA(op, OpExpr) || list_length(op->args) != 2 ||
+			get_opcode(op->opno) != eqproc)
+			continue;
+		v = strip_var(linitial(op->args));
+		c = lsecond(op->args);
+		if (v == NULL)
+		{
+			v = strip_var(lsecond(op->args));
+			c = linitial(op->args);
+		}
+		if (v == NULL || v->varno != rel->relid || v->varattno != att ||
+			!IsA(c, Const) || ((Const *) c)->constisnull)
+			continue;
+		*value = ((Const *) c)->constvalue;
+		return true;
+	}
+	return false;
+}
+
+static bool
+is_empty_ref(Datum value)
+{
+	bytea	   *b = DatumGetByteaPP(value);
+	const char *p = VARDATA_ANY(b);
+	int			len = VARSIZE_ANY_EXHDR(b);
+
+	if (len != REF_LEN)
+		return false;
+	for (int i = 0; i < len; i++)
+		if (p[i] != 0)
+			return false;
+	return true;
+}
+
+/*
+ * Frequencies of (kind = v AND ref = empty) for each v, from an extended MCV
+ * on (kindatt, refatt).  Returns false when there is no such MCV.
+ */
+static bool
+bytea_eq(Datum a, Datum b)
+{
+	bytea	   *x = DatumGetByteaPP(a),
+			   *y = DatumGetByteaPP(b);
+
+	return VARSIZE_ANY_EXHDR(x) == VARSIZE_ANY_EXHDR(y) &&
+		memcmp(VARDATA_ANY(x), VARDATA_ANY(y), VARSIZE_ANY_EXHDR(x)) == 0;
+}
+
+typedef struct KindFreq
+{
+	Datum		value;
+	double		freq;
+} KindFreq;
+
+static bool
+empty_kind_dist(RelOptInfo *rel, AttrNumber kindatt, AttrNumber refatt,
+				List **items, double *covered)
+{
+	ListCell   *lc;
+
+	foreach(lc, rel->statlist)
+	{
+		StatisticExtInfo *st = lfirst(lc);
+		MCVList    *mcv;
+		int			ik,
+					ir;
+
+		if (st->kind != STATS_EXT_MCV || st->inherit ||
+			!bms_is_member(kindatt, st->keys) || !bms_is_member(refatt, st->keys))
+			continue;
+		ik = bms_member_index(st->keys, kindatt);
+		ir = bms_member_index(st->keys, refatt);
+		mcv = statext_mcv_load(st->statOid, false);
+		*items = NIL;
+		*covered = 0;
+		for (uint32 i = 0; i < mcv->nitems; i++)
+		{
+			MCVItem    *it = &mcv->items[i];
+			KindFreq   *kf;
+			ListCell   *lc2;
+			bool		merged = false;
+
+			if (it->isnull[ik] || it->isnull[ir] || !is_empty_ref(it->values[ir]))
+				continue;
+			/* MCVs on more than two columns list a kind several times */
+			foreach(lc2, *items)
+			{
+				kf = lfirst(lc2);
+				if (bytea_eq(kf->value, it->values[ik]))
+				{
+					kf->freq += it->frequency;
+					merged = true;
+					break;
+				}
+			}
+			if (!merged)
+			{
+				kf = palloc(sizeof(KindFreq));
+				kf->value = it->values[ik];
+				kf->freq = it->frequency;
+				*items = lappend(*items, kf);
+			}
+			*covered += it->frequency;
+		}
+		return true;
+	}
+	return false;
+}
+
+/*
+ * P(A.k = B.k | A.x and B.x both empty), from the extended MCVs of both
+ * sides; -1 when either side has none or lists no empty reference.
+ */
+static double
+empty_kind_match(RelOptInfo *rela, AttrNumber ka, AttrNumber xa,
+				 RelOptInfo *relb, AttrNumber kb, AttrNumber xb)
+{
+	List	   *la,
+			   *lb;
+	double		ca,
+				cb,
+				m = 0;
+	ListCell   *lc;
+
+	if (!empty_kind_dist(rela, ka, xa, &la, &ca) ||
+		!empty_kind_dist(relb, kb, xb, &lb, &cb) || ca <= 0 || cb <= 0)
+		return -1;
+	foreach(lc, la)
+	{
+		KindFreq   *fa = lfirst(lc);
+		ListCell   *lc2;
+
+		foreach(lc2, lb)
+		{
+			KindFreq   *fb = lfirst(lc2);
+
+			if (bytea_eq(fa->value, fb->value))
+				m += fa->freq * fb->freq;
+		}
+	}
+	/* the part the MCVs do not cover is assumed to match like the rest */
+	return m / (ca * cb);
+}
+
+/* the operator's original estimate of "args" */
+static double
+orig_sel(OprEntry *oe, Oid opr, Oid coll, PlannerInfo *root, List *args,
+		 int varRelid, JoinType jointype, SpecialJoinInfo *sjinfo, bool join)
+{
+	if (join)
+	{
+		if (oe == NULL)
+			return DatumGetFloat8(DirectFunctionCall5Coll(eqjoinsel, coll, PointerGetDatum(root),
+														  ObjectIdGetDatum(opr), PointerGetDatum(args),
+														  Int16GetDatum(jointype), PointerGetDatum(sjinfo)));
+		if (!OidIsValid(oe->oldjoin))
+			return 0.5;
+		return DatumGetFloat8(OidFunctionCall5Coll(oe->oldjoin, coll, PointerGetDatum(root),
+												   ObjectIdGetDatum(opr), PointerGetDatum(args),
+												   Int16GetDatum(jointype), PointerGetDatum(sjinfo)));
+	}
+	if (oe == NULL)
+		return DatumGetFloat8(DirectFunctionCall4Coll(eqsel, coll, PointerGetDatum(root),
+													  ObjectIdGetDatum(opr), PointerGetDatum(args),
+													  Int32GetDatum(varRelid)));
+	if (!OidIsValid(oe->oldrest))
+		return 0.5;
+	return DatumGetFloat8(OidFunctionCall4Coll(oe->oldrest, coll, PointerGetDatum(root),
+											   ObjectIdGetDatum(opr), PointerGetDatum(args),
+											   Int32GetDatum(varRelid)));
+}
+
+/*
+ * Selectivity of a kind clause implied by reference equality, or -1 if the
+ * clause is not one.  'join' says which original estimator applies.
+ */
+static double
+implied_kind_sel(PlannerInfo *root, Oid opr, Oid coll, List *args, int varRelid,
+				 JoinType jointype, SpecialJoinInfo *sjinfo, bool join)
+{
+	QState	   *qs;
+	Var		   *a,
+			   *b;
+	RelRefs    *ra,
+			   *rb;
+	RefColInfo *ca,
+			   *cb;
+	bool		ta,
+				tb;
+	OprEntry   *oe;
+
+	if (list_length(args) != 2 || (qs = get_qstate(root, false)) == NULL)
+		return -1;
+	ensure_cache();
+	oe = find_opr(opr);
+
+	a = strip_var(linitial(args));
+	b = strip_var(lsecond(args));
+
+	/* "A.k = const" with "A.x = non-empty const" */
+	if ((a == NULL) != (b == NULL))
+	{
+		Var		   *v = a ? a : b;
+		Node	   *c = a ? lsecond(args) : linitial(args);
+		Datum		xval;
+
+		if (!IsA(c, Const) || ((Const *) c)->constisnull)
+			return -1;
+		ra = find_rel(qs, v->varno);
+		if ((ca = find_kindcol(ra, v->varattno, &ta)) == NULL)
+			return -1;
+		if (!const_restriction(find_base_rel(root, v->varno), ca->att, opr, &xval) ||
+			is_empty_ref(xval))
+			return -1;
+		if (refsel_trace)
+			elog(NOTICE, "pg_refsel implied: %s.%s = const by %s = const, sel=1",
+				 get_rel_name(ra->relid), get_attname(ra->relid, v->varattno, false),
+				 get_attname(ra->relid, ca->att, false));
+		return 1.0;
+	}
+
+	/* "A.k = B.k" with A.x and B.x in one equivalence class */
+	if (a == NULL || b == NULL || a->varno == b->varno)
+		return -1;
+	ra = find_rel(qs, a->varno);
+	rb = find_rel(qs, b->varno);
+	if ((ca = find_kindcol(ra, a->varattno, &ta)) == NULL ||
+		(cb = find_kindcol(rb, b->varattno, &tb)) == NULL || ta != tb)
+		return -1;
+	if (!ec_has_pair(root, a->varno, ca->att, b->varno, cb->att) &&
+		!joininfo_has_pair(find_base_rel(root, a->varno), ca->att, b->varno, cb->att, opr))
+		return -1;
+
+	/*
+	 * "_TYPE = _TYPE" next to "_RTRef = _RTRef": the kind clause carries the
+	 * empty references, and with equal kinds two empty values are of the same
+	 * type, except for primitive values against an undefined one (both have a
+	 * zero kind).  Count the type clause once, as implied.
+	 */
+	if (ta && ca->discatt != 0 && cb->discatt != 0 &&
+		(ec_has_pair(root, a->varno, ca->discatt, b->varno, cb->discatt) ||
+		 joininfo_has_pair(find_base_rel(root, a->varno), ca->discatt, b->varno, cb->discatt, opr)))
+	{
+		if (refsel_trace)
+			elog(NOTICE, "pg_refsel implied: %s.%s = %s.%s by %s = %s, sel=1",
+				 get_rel_name(ra->relid), get_attname(ra->relid, a->varattno, false),
+				 get_rel_name(rb->relid), get_attname(rb->relid, b->varattno, false),
+				 get_attname(ra->relid, ca->discatt, false), get_attname(rb->relid, cb->discatt, false));
+		return 1.0;
+	}
+
+	{
+		RelOptInfo *rela = find_base_rel(root, a->varno),
+				   *relb = find_base_rel(root, b->varno);
+		char		zero[REF_LEN] = {0};
+		Datum		empty = make_bytea(zero, REF_LEN);
+		double		fa = value_freq(root, rela, ca->att, BYTEAOID, InvalidOid, empty),
+					fb = value_freq(root, relb, cb->att, BYTEAOID, InvalidOid, empty),
+					w = 0,
+					sk = 1,
+					sel;
+
+		if (fa > 0 && fb > 0)
+		{
+			Var		   *xa = copyObject(a),
+					   *xb = copyObject(b);
+			double		sx;
+
+			xa->varattno = ca->att;
+			xb->varattno = cb->att;
+			sx = orig_sel(oe, opr, coll, root, list_make2(xa, xb), varRelid,
+						  jointype, sjinfo, join);
+			w = (sx > 0) ? Min(1.0, fa * fb / sx) : 1.0;
+			if (w > 0)
+			{
+				sk = empty_kind_match(rela, a->varattno, ca->att, relb, b->varattno, cb->att);
+				if (sk < 0)
+					sk = orig_sel(oe, opr, coll, root, args, varRelid, jointype, sjinfo, join);
+			}
+		}
+		sel = (1.0 - w) + w * sk;
+		CLAMP_PROBABILITY(sel);
+		if (refsel_trace)
+			elog(NOTICE, "pg_refsel implied: %s.%s = %s.%s by %s = %s, empty share %.4f, sel=%g",
+				 get_rel_name(ra->relid), get_attname(ra->relid, a->varattno, false),
+				 get_rel_name(rb->relid), get_attname(rb->relid, b->varattno, false),
+				 get_attname(ra->relid, ca->att, false), get_attname(rb->relid, cb->att, false),
+				 w, sel);
+		return sel;
+	}
+}
+
+/* ------------------------------------------------------------------------
  * Estimators
  * ------------------------------------------------------------------------
  */
@@ -991,6 +1432,15 @@ refsel_restrict(PG_FUNCTION_ARGS)
 	List	   *args = (List *) PG_GETARG_POINTER(2);
 	int			varRelid = PG_GETARG_INT32(3);
 	OprEntry   *oe;
+
+	if (refsel_enabled && planner_depth > 0)
+	{
+		double		ks = implied_kind_sel(root, opr, PG_GET_COLLATION(), args, varRelid,
+										  JOIN_INNER, NULL, false);
+
+		if (ks >= 0)
+			PG_RETURN_FLOAT8(ks);
+	}
 
 	if (refsel_enabled && varRelid > 0 && planner_depth > 0)
 	{
@@ -1036,6 +1486,15 @@ refsel_join(PG_FUNCTION_ARGS)
 	JoinType	jointype = (JoinType) PG_GETARG_INT16(3);
 	SpecialJoinInfo *sjinfo = (SpecialJoinInfo *) PG_GETARG_POINTER(4);
 	OprEntry   *oe;
+
+	if (refsel_enabled && planner_depth > 0 && sjinfo != NULL)
+	{
+		double		ks = implied_kind_sel(root, opr, PG_GET_COLLATION(), args, 0,
+										  jointype, sjinfo, true);
+
+		if (ks >= 0)
+			PG_RETURN_FLOAT8(ks);
+	}
 
 	if (refsel_enabled && planner_depth > 0 && sjinfo != NULL)
 	{
