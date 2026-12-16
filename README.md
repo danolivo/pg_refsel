@@ -102,8 +102,9 @@ independent.
 | `A.kind = c`, `A.type = c` | a restriction `A.ref = c2` with a non-empty `c2` | 1 |
 
 Here `w = f(A.ref = empty) * f(B.ref = empty) / sel(A.ref = B.ref)` is the
-share of reference matches that are two empty references, whose kinds need
-not agree: an empty reference of a given kind keeps that kind, while an
+share of reference matches that are two empty references (`f` from the MCV
+list of each column; an empty reference outside it counts as absent), whose
+kinds need not agree: an empty reference of a given kind keeps that kind, while an
 undefined or primitive value of a composite field has a zero reference and a
 zero kind. `s` is the probability that two empty values have the same kind:
 from extended MCVs on (kind, reference) of both sides when they exist, the
@@ -132,7 +133,7 @@ of kind 2):
 | `NOT EXISTS` on that field | 5 000 | 1 | 5 000 |
 | composite field, 10 % kind 2, the rest undefined | 2 500 | 25 000 | 2 496 |
 | rows per probe of the inner index scan (`with_restrict`) | 100 | 1 | 100 |
-| recorder = recorder, kind and reference | 68 400 | 22 800 | 68 310 |
+| recorder = recorder, kind and reference | 68 400 | 22 800 | 68 400 |
 | composite = composite (type, kind, reference), MCVs on (kind, reference) | 1 720 000 | 517 135 | 1 720 000 |
 | the same without those MCVs | 1 720 000 | 517 135 | 1 044 561 |
 | kind and reference against constants | 400 | 69 | 400 |

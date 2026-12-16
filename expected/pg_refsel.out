@@ -307,7 +307,7 @@ SELECT * FROM report2();
 ----+-------------------------------------------------------------------------------------------------------------+---------+---------+---------
  21 | composite = composite: _TYPE, _RTRef, _RRRef                                                                | 1720000 |  517135 | 1044561
  22 | composite = composite, non-empty only (the core's estimate of the reference clause ignores the restriction) |  420000 |  344757 |  696374
- 23 | recorder = recorder                                                                                         |   68400 |   22800 |   68310
+ 23 | recorder = recorder                                                                                         |   68400 |   22800 |   68400
  24 | LEFT JOIN on the composite                                                                                  |       0 |       1 |       1
  25 | EXISTS on the composite                                                                                     |    6000 |    6000 |    6000
  26 | kinds without the reference (must not change)                                                               |  867200 |  889011 |  889011
@@ -325,7 +325,7 @@ SELECT * FROM report2() WHERE id IN (21, 23, 24);
  id |                    descr                     | actual  | est_off | est_on  
 ----+----------------------------------------------+---------+---------+---------
  21 | composite = composite: _TYPE, _RTRef, _RRRef | 1720000 |  517135 | 1720000
- 23 | recorder = recorder                          |   68400 |   22800 |   68310
+ 23 | recorder = recorder                          |   68400 |   22800 |   68400
  24 | LEFT JOIN on the composite                   |       0 |       1 |       1
 (3 rows)
 

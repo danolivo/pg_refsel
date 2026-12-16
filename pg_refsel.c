@@ -1271,6 +1271,37 @@ empty_kind_match(RelOptInfo *rela, AttrNumber ka, AttrNumber xa,
 	return m / (ca * cb);
 }
 
+/*
+ * Frequency of the empty reference among the MCVs of rel.att, or 0 when it
+ * is not one of them.  var_eq_const() would give a value outside the MCV
+ * list the average frequency of a distinct value, which for a column of
+ * unique keys looks like a share of empty references that is not there.
+ */
+static double
+empty_mcv_freq(PlannerInfo *root, RelOptInfo *rel, AttrNumber att)
+{
+	VariableStatData vardata;
+	AttStatsSlot sslot;
+	Var		   *var = makeVar(rel->relid, att, BYTEAOID, -1, InvalidOid, 0);
+	double		f = 0;
+
+	examine_variable(root, (Node *) var, 0, &vardata);
+	if (HeapTupleIsValid(vardata.statsTuple) &&
+		get_attstatsslot(&sslot, vardata.statsTuple, STATISTIC_KIND_MCV,
+						 InvalidOid, ATTSTATSSLOT_VALUES | ATTSTATSSLOT_NUMBERS))
+	{
+		for (int i = 0; i < sslot.nvalues; i++)
+			if (is_empty_ref(sslot.values[i]))
+			{
+				f = sslot.numbers[i];
+				break;
+			}
+		free_attstatsslot(&sslot);
+	}
+	ReleaseVariableStats(vardata);
+	return f;
+}
+
 /* the operator's original estimate of "args" */
 static double
 orig_sel(OprEntry *oe, Oid opr, Oid coll, PlannerInfo *root, List *args,
@@ -1381,10 +1412,8 @@ implied_kind_sel(PlannerInfo *root, Oid opr, Oid coll, List *args, int varRelid,
 	{
 		RelOptInfo *rela = find_base_rel(root, a->varno),
 				   *relb = find_base_rel(root, b->varno);
-		char		zero[REF_LEN] = {0};
-		Datum		empty = make_bytea(zero, REF_LEN);
-		double		fa = value_freq(root, rela, ca->att, BYTEAOID, InvalidOid, empty),
-					fb = value_freq(root, relb, cb->att, BYTEAOID, InvalidOid, empty),
+		double		fa = empty_mcv_freq(root, rela, ca->att),
+					fb = empty_mcv_freq(root, relb, cb->att),
 					w = 0,
 					sk = 1,
 					sel;
