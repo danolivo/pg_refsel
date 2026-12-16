@@ -85,35 +85,51 @@ this join, and `P_nz` is taken as 1, as the core does for an FK.
 
 `P_nz` is computed once per (R, column, T) per query.
 
-## Implied kind clauses
+## Reference = reference
 
-1C compares a reference with its kind and type columns together: a join of
-two registers on their recorders is `A._recordertref = B._recordertref AND
-A._recorderrref = B._recorderrref`, a join on a composite field adds
-`A.<x>_type = B.<y>_type`, and a lookup of one object is `<x>_rtref = c1 AND
-<x>_rrref = c2`. A non-empty reference identifies its object and so its kind,
-but the planner multiplies in the selectivity of the kind clause as if it were
-independent.
+`A.ref = B.ref` between two reference columns (a register joined to another
+register, to a temporary table of keys, the inner side of a nested loop) is
+estimated by pg_refsel as well. The core takes the reference column alone:
+for a join it matches MCV lists, for the inner side of a parameterized scan it
+takes 1/n_distinct. 1C references are dominated by empty values, and every
+empty value equals every other empty value of the same kind: an outer row with
+an undefined value finds every undefined row inside (millions), one with a
+filled reference finds a handful. 1/n_distinct averages both into a few dozen.
 
-| clause | condition | selectivity |
-|---|---|---|
-| `A.kind = B.kind` | `A.ref = B.ref` in an equivalence class or an outer join clause | `(1 - w) + w * s` |
-| `A.type = B.type` | in addition, `A.kind = B.kind` is equated | 1 |
-| `A.kind = c`, `A.type = c` | a restriction `A.ref = c2` with a non-empty `c2` | 1 |
+The selectivity, the same for a join and for a parameterized scan (expected
+matches per outer row divided by the inner rows):
 
-Here `w = f(A.ref = empty) * f(B.ref = empty) / sel(A.ref = B.ref)` is the
-share of reference matches that are two empty references (`f` from the MCV
-list of each column; an empty reference outside it counts as absent), whose
-kinds need not agree: an empty reference of a given kind keeps that kind, while an
-undefined or primitive value of a composite field has a zero reference and a
-zero kind. `s` is the probability that two empty values have the same kind:
-from extended MCVs on (kind, reference) of both sides when they exist, the
-original estimate of the kind clause otherwise. With equal kinds two empty
-values are taken to have the same type, which is not true for a primitive
-value against an undefined one.
+```
+S = sum over empty groups g of fA(g) * fB(g)
+  + non-empty values: MCV matching, the rest spread over n_distinct
+```
 
-The rule is an assumption about the data: a reference value belongs to one
-kind. It holds for 1C object identifiers.
+An empty group is (kind, type) of an empty value when the kind and type
+columns of both sides are equated next to the reference, a single group
+"empty" otherwise. The kind and type clauses then get selectivity 1: a filled
+reference determines its kind, and the kinds of empty values are matched
+inside S.
+
+| frequency | source |
+|---|---|
+| empty values | MCV of the reference column |
+| empty values by kind | extended MCV on (kind, reference); without it a zero kind is taken as always empty (undefined and primitive values of a composite field) and the remaining empty values are spread over the kinds in proportion to their frequency |
+| kind zero by type | MCV of the type column (undefined, number, string, ...) |
+
+Each side is conditioned on its own restrictions `ref = empty`, `ref <> empty`,
+`kind IN (...)` and `type IN (...)`: the core multiplies those in itself, so S
+is the match probability among the rows that pass them. For a semi or anti
+join S becomes the share of outer rows with a partner.
+
+Without extended statistics the spread of empty values over kinds is a guess.
+For references of a register, where empty values of one kind are common,
+create an MCV on the pair:
+
+```sql
+CREATE STATISTICS ON _recordertref, _recorderrref FROM _accumrgNNN;
+```
+
+`kind = c1 AND ref = c2` with a filled `c2` also gets 1 for the kind clause.
 
 ## Example
 
@@ -135,9 +151,12 @@ of kind 2):
 | rows per probe of the inner index scan (`with_restrict`) | 100 | 1 | 100 |
 | recorder = recorder, kind and reference | 68 400 | 22 800 | 68 400 |
 | composite = composite (type, kind, reference), MCVs on (kind, reference) | 1 720 000 | 517 135 | 1 720 000 |
-| the same without those MCVs | 1 720 000 | 517 135 | 1 044 561 |
+| the same without those MCVs | 1 720 000 | 517 135 | 1 522 597 |
+| composite = composite, filled values only | 420 000 | 344 757 | 420 000 |
 | kind and reference against constants | 400 | 69 | 400 |
-| rows per probe of an index scan on (kind, reference) | 5 | 2 | 5 |
+| recorder = recorder, one kind of empty values, MCVs on (kind, reference) | 6 000 000 | 2 574 857 | 6 000 000 |
+| rows per probe, outer mostly undefined (inner: 74% undefined) | 14 652 | 98 | 14 652 |
+| rows per probe, outer recorder never empty | 0 | 51 | 1 |
 
 Clauses with a constant (`ref = <empty>`), reference = reference, and targets
 without a unique index keep their usual estimates. A target whose unique index
@@ -202,13 +221,12 @@ off per session, and you can re-attach in the other mode at any time.
 - Skew inside a kind is not modelled: the estimate is the average per target
   row. A few heavy documents among many light ones still need statistics on
   values (MCV matching), which this extension does not do.
-- The core estimates `A.ref = B.ref` from the columns' statistics, without
-  the relations' restrictions. When a restriction removes the empty
-  references, that estimate still counts the matches between them, and the
-  implied kind clause does not correct it.
-- A kind restricted by a constant that the planner propagates through an
-  equivalence class (`A.kind = c AND A.kind = B.kind AND A.ref = B.ref`)
-  becomes a restriction `B.kind = c` and is not treated as implied.
+- Restrictions other than on the reference, its kind and its type are not
+  taken into account: frequencies come from the whole table, as in the core's
+  `eqjoinsel`. After another join the outer rows may have a different share
+  of empty values.
+- The number of distinct filled references of one kind is not stored; it is
+  approximated from the column's n_distinct and the kind's share.
 - Dangling references (to deleted objects) are counted as having a partner.
 - Inheritance and partitioning are ignored.
 

@@ -249,16 +249,93 @@ BEGIN
 	SET LOCAL enable_mergejoin = off;
 	SET LOCAL enable_seqscan = off;
 	SET LOCAL enable_bitmapscan = off;
-	EXECUTE $q$EXPLAIN (FORMAT JSON) SELECT 1 FROM _inforg30 a JOIN _inforg32 b ON a._fld31_rtref = b._fld33_rtref AND a._fld31_rrref = b._fld33_rrref WHERE a._n = 3 AND a._fld31_rrref <> '\x00000000000000000000000000000000'$q$ INTO p;
+	EXECUTE $q$EXPLAIN (FORMAT JSON) SELECT 1 FROM _inforg30 a JOIN _inforg32 b ON a._fld31_rtref = b._fld33_rtref AND a._fld31_rrref = b._fld33_rrref WHERE a._fld31_rrref <> '\x00000000000000000000000000000000'$q$ INTO p;
 	SELECT (n->>'Plan Rows')::float8 INTO r FROM jsonb_path_query(p, 'lax $.**') n
 	 WHERE n ? 'Node Type' AND n->>'Relation Name' = '_inforg32' LIMIT 1;
 	RETURN r;
 END $$;
 SET pg_refsel.enabled = off;
-SELECT probe2() AS probe_off;		-- actual: 5 (a constant on a's kind would be propagated to b)
+SELECT round(count(*)::numeric / (SELECT count(*) FROM _inforg30 WHERE _fld31_rrref <> '\x00000000000000000000000000000000'), 1) AS actual_per_probe
+  FROM _inforg30 a JOIN _inforg32 b ON a._fld31_rtref = b._fld33_rtref AND a._fld31_rrref = b._fld33_rrref
+ WHERE a._fld31_rrref <> '\x00000000000000000000000000000000';
+SELECT probe2() AS probe_off;
 SET pg_refsel.enabled = on;
 SELECT probe2() AS probe_on;
 DROP INDEX _inforg32__fld33_rtref__fld33_rrref_idx;
+-- a kind restricted by a constant: S is the match probability among the rows
+-- that pass the restriction (the core multiplies the restriction in itself)
+CREATE TABLE _accumrg60 (_recordertref bytea, _recorderrref bytea);
+INSERT INTO _accumrg60 SELECT code(1), ref(600000 + i % 200) FROM generate_series(1, 2000) i;
+INSERT INTO _accumrg60 SELECT code(2), ref(0) FROM generate_series(1, 3000) i;	-- empty, kind 2
+CREATE TABLE _accumrg61 (_recordertref bytea, _recorderrref bytea);
+INSERT INTO _accumrg61 SELECT code(1), ref(600000 + i % 200) FROM generate_series(1, 1000) i;
+INSERT INTO _accumrg61 SELECT code(2), ref(0) FROM generate_series(1, 2000) i;
+INSERT INTO _accumrg61 SELECT code(1), ref(0) FROM generate_series(1, 500) i;	-- empty, kind 1
+ANALYZE _accumrg60, _accumrg61;
+INSERT INTO q2 VALUES
+ (29, 'recorder = recorder, kind 1 only',
+	$$SELECT 1 FROM _accumrg60 a JOIN _accumrg61 b ON a._recordertref = b._recordertref AND a._recorderrref = b._recorderrref WHERE a._recordertref = '\x00000001'$$),
+ (30, 'recorder = recorder, kind 2 only (empty values)',
+	$$SELECT 1 FROM _accumrg60 a JOIN _accumrg61 b ON a._recordertref = b._recordertref AND a._recorderrref = b._recorderrref WHERE a._recordertref = '\x00000002'$$),
+ (31, 'recorder = recorder, a filled',
+	$$SELECT 1 FROM _accumrg60 a JOIN _accumrg61 b ON a._recordertref = b._recordertref AND a._recorderrref = b._recorderrref WHERE a._recorderrref <> '\x00000000000000000000000000000000'$$);
+SELECT * FROM report2() WHERE id >= 29;
+-- without joint statistics the empty values are spread over the kinds; an
+-- extended MCV on (kind, reference) says which kinds they belong to
+CREATE STATISTICS _accumrg60_rec (mcv) ON _recordertref, _recorderrref FROM _accumrg60;
+CREATE STATISTICS _accumrg61_rec (mcv) ON _recordertref, _recorderrref FROM _accumrg61;
+ANALYZE _accumrg60, _accumrg61;
+SELECT * FROM report2() WHERE id >= 29;
+
+-- the inner side of a nested loop on reference = reference: an outer row with
+-- an undefined value finds every undefined row inside, one with a non-empty
+-- value finds a few.  The core takes 1/n_distinct for both.
+CREATE TABLE _accumrg50 (_recordertref bytea, _recorderrref bytea,
+	_fld51_type bytea, _fld51_rtref bytea, _fld51_rrref bytea, _n int);
+INSERT INTO _accumrg50 SELECT code(7), ref(500000 + i), '\x01', code(0), ref(0), i
+	FROM generate_series(1, 1980) i;			-- 99%: _fld51 undefined
+INSERT INTO _accumrg50 SELECT code(7), ref(500000 + i), '\x08', code(9), ref(900000 + i % 20), i
+	FROM generate_series(1981, 2000) i;
+CREATE TABLE _inforg52 (_fld53_type bytea, _fld53_rtref bytea, _fld53_rrref bytea, _flag bool);
+INSERT INTO _inforg52 SELECT '\x01', code(0), ref(0), i % 1000 = 0
+	FROM generate_series(1, 14800) i;			-- 74% undefined
+INSERT INTO _inforg52 SELECT '\x08', code(9), ref(0), false
+	FROM generate_series(1, 5000) i;			-- 25% empty of kind 9
+INSERT INTO _inforg52 SELECT '\x08', code(9), ref(900000 + i % 50), false
+	FROM generate_series(1, 200) i;				-- 1% non-empty: 50 objects
+CREATE INDEX ON _inforg52 (_fld53_type, _fld53_rtref, _fld53_rrref);
+ANALYZE _accumrg50, _inforg52;
+CREATE FUNCTION probe3(cond text) RETURNS float8 LANGUAGE plpgsql AS $$
+DECLARE p jsonb; r float8;
+BEGIN
+	SET LOCAL enable_hashjoin = off;
+	SET LOCAL enable_mergejoin = off;
+	SET LOCAL enable_seqscan = off;
+	SET LOCAL enable_bitmapscan = off;
+	SET LOCAL enable_material = off;
+	EXECUTE 'EXPLAIN (FORMAT JSON) SELECT 1 FROM _accumrg50 a JOIN _inforg52 b ON ' || cond INTO p;
+	SELECT (n->>'Plan Rows')::float8 INTO r FROM jsonb_path_query(p, 'lax $.**') n
+	 WHERE n ? 'Node Type' AND n->>'Relation Name' = '_inforg52' LIMIT 1;
+	RETURN r;
+END $$;
+CREATE FUNCTION probe3_report() RETURNS TABLE (probe text, actual_per_probe numeric, est_off float8, est_on float8)
+LANGUAGE plpgsql AS $$
+DECLARE c text;
+BEGIN
+	FOREACH c IN ARRAY ARRAY[
+		'b._fld53_type = a._fld51_type AND b._fld53_rtref = a._fld51_rtref AND b._fld53_rrref = a._fld51_rrref',
+		'b._fld53_type = ''\x08'' AND b._fld53_rtref = a._recordertref AND b._fld53_rrref = a._recorderrref'] LOOP
+		EXECUTE 'SELECT round(count(*)::numeric / 2000, 1) FROM _accumrg50 a JOIN _inforg52 b ON ' || c INTO actual_per_probe;
+		probe := CASE WHEN c LIKE '%_fld51_type%' THEN 'composite, outer mostly undefined' ELSE 'recorder, never empty' END;
+		SET LOCAL pg_refsel.enabled = off;
+		est_off := probe3(c);
+		SET LOCAL pg_refsel.enabled = on;
+		est_on := probe3(c);
+		RETURN NEXT;
+	END LOOP;
+END $$;
+SELECT * FROM probe3_report();
+
 SET pg_refsel.trace = on;
 EXPLAIN (COSTS OFF) SELECT 1 FROM _inforg30 a JOIN _inforg32 b ON a._fld31_type = b._fld33_type AND a._fld31_rtref = b._fld33_rtref AND a._fld31_rrref = b._fld33_rrref;
 RESET pg_refsel.trace;

@@ -243,6 +243,7 @@ typedef struct QState
 	int			depth;
 	List	   *rels;			/* of RelRefs */
 	List	   *cols;			/* of RefCol, created on demand */
+	List	   *pairs;			/* of PairEst, created on demand */
 } QState;
 
 static MemoryContext qctx = NULL;
@@ -1236,98 +1237,700 @@ empty_kind_dist(RelOptInfo *rel, AttrNumber kindatt, AttrNumber refatt,
 	return false;
 }
 
-/*
- * P(A.k = B.k | A.x and B.x both empty), from the extended MCVs of both
- * sides; -1 when either side has none or lists no empty reference.
+/* ------------------------------------------------------------------------
+ * Reference = reference
+ *
+ * "A.x = B.x" between two reference columns, with or without their kind and
+ * type columns equated next to it.  The core estimates the clause from the
+ * reference column alone: for a join with MCV matching, for the inner side
+ * of a parameterized scan with 1/n_distinct.  1C references are dominated by
+ * empty values (16 zero bytes): every empty value equals every other empty
+ * value of the same kind (and type), so an outer row with an empty reference
+ * finds all inner rows with an empty reference, typically millions, and an
+ * outer row with a non-empty one finds a handful.  1/n_distinct averages the
+ * two into a few dozen.
+ *
+ * The estimate, the same for a join and for the inner side of a nested loop
+ * (selectivity = expected matches per outer row / inner rows):
+ *
+ *	 S = sum over empty groups g of fA(g) * fB(g)
+ *	   + non-empty values: MCV matching, the rest spread over n_distinct
+ *
+ * An empty group is (kind, type) of an empty value when the kind (type)
+ * columns of both sides are equated as well, one group "empty" otherwise.
+ * The kind and type clauses themselves then get selectivity 1: a non-empty
+ * reference determines its kind, and the kinds of empty values are already
+ * matched inside S.
+ *
+ * Group frequencies: from an extended MCV on (kind, reference) when there is
+ * one; otherwise a zero kind is taken as always empty (undefined and
+ * primitive values of a composite field), and the remaining empty values are
+ * spread over the non-zero kinds in proportion to the kinds' frequencies.
+ * Empty values of kind zero are split by the type column's MCV (undefined,
+ * number, string, ...) when the type columns are equated.
+ * ------------------------------------------------------------------------
  */
-static double
-empty_kind_match(RelOptInfo *rela, AttrNumber ka, AttrNumber xa,
-				 RelOptInfo *relb, AttrNumber kb, AttrNumber xb)
+
+#define KIND_ANY	(-1)
+
+static bool pair_equated(PlannerInfo *root, Index ra, AttrNumber atta, Index rb,
+						 AttrNumber attb, Oid opr);
+
+typedef struct GroupFreq
 {
-	List	   *la,
-			   *lb;
-	double		ca,
-				cb,
-				m = 0;
-	ListCell   *lc;
+	int64		kind;			/* 4-byte kind as unsigned, or KIND_ANY */
+	int			type;			/* type byte, or -1 */
+	double		freq;
+} GroupFreq;
 
-	if (!empty_kind_dist(rela, ka, xa, &la, &ca) ||
-		!empty_kind_dist(relb, kb, xb, &lb, &cb) || ca <= 0 || cb <= 0)
-		return -1;
-	foreach(lc, la)
-	{
-		KindFreq   *fa = lfirst(lc);
-		ListCell   *lc2;
+typedef struct SideStats
+{
+	double		nullfrac;
+	double		f_empty;
+	double		f_nonempty;
+	double		nd_nonempty;	/* distinct non-empty values */
+	List	   *groups;			/* of GroupFreq: empty values */
+	int			nmcv;			/* non-empty MCV values, sorted */
+	bytea	  **mcv_vals;
+	double	   *mcv_freqs;
+} SideStats;
 
-		foreach(lc2, lb)
-		{
-			KindFreq   *fb = lfirst(lc2);
+typedef struct PairEst
+{
+	Index		rti_a;
+	AttrNumber	att_a;
+	Index		rti_b;
+	AttrNumber	att_b;
+	bool		use_kind;
+	bool		use_type;
+	bool		ok;
+	double		s_empty;		/* empty-group part of S */
+	double		s_nonempty;		/* non-empty part of S */
+	SideStats	sa;
+	SideStats	sb;
+} PairEst;
 
-			if (bytea_eq(fa->value, fb->value))
-				m += fa->freq * fb->freq;
-		}
-	}
-	/* the part the MCVs do not cover is assumed to match like the rest */
-	return m / (ca * cb);
+static int64
+kind_key(Datum d)
+{
+	bytea	   *b = DatumGetByteaPP(d);
+	const unsigned char *p = (const unsigned char *) VARDATA_ANY(b);
+	int			len = VARSIZE_ANY_EXHDR(b);
+	uint64		v = 0;
+
+	if (len > 8)
+		return KIND_ANY;
+	for (int i = 0; i < len; i++)
+		v = (v << 8) | p[i];
+	return (int64) v;
 }
 
-/*
- * Frequency of the empty reference among the MCVs of rel.att, or 0 when it
- * is not one of them.  var_eq_const() would give a value outside the MCV
- * list the average frequency of a distinct value, which for a column of
- * unique keys looks like a share of empty references that is not there.
- */
-static double
-empty_mcv_freq(PlannerInfo *root, RelOptInfo *rel, AttrNumber att)
+static int
+type_key(Datum d)
+{
+	bytea	   *b = DatumGetByteaPP(d);
+
+	if (VARSIZE_ANY_EXHDR(b) != 1)
+		return -1;
+	return ((const unsigned char *) VARDATA_ANY(b))[0];
+}
+
+static int
+cmp_bytea_ptr(const void *a, const void *b)
+{
+	const bytea *x = *(const bytea *const *) a;
+	const bytea *y = *(const bytea *const *) b;
+	int			lx = VARSIZE_ANY_EXHDR(x),
+				ly = VARSIZE_ANY_EXHDR(y);
+	int			c = memcmp(VARDATA_ANY(x), VARDATA_ANY(y), Min(lx, ly));
+
+	return c != 0 ? c : (lx > ly) - (lx < ly);
+}
+
+typedef struct McvItem
+{
+	bytea	   *val;
+	double		freq;
+} McvItem;
+
+static int
+cmp_mcv_item(const void *a, const void *b)
+{
+	return cmp_bytea_ptr(&((const McvItem *) a)->val, &((const McvItem *) b)->val);
+}
+
+/* MCV values and frequencies of rel.att; false without statistics */
+static bool
+column_mcv(PlannerInfo *root, RelOptInfo *rel, AttrNumber att, double *nullfrac,
+		   double *nd, int *n, Datum **vals, double **freqs)
 {
 	VariableStatData vardata;
 	AttStatsSlot sslot;
 	Var		   *var = makeVar(rel->relid, att, BYTEAOID, -1, InvalidOid, 0);
-	double		f = 0;
+	bool		isdefault;
 
+	*n = 0;
+	*vals = NULL;
+	*freqs = NULL;
 	examine_variable(root, (Node *) var, 0, &vardata);
-	if (HeapTupleIsValid(vardata.statsTuple) &&
-		get_attstatsslot(&sslot, vardata.statsTuple, STATISTIC_KIND_MCV,
+	if (!HeapTupleIsValid(vardata.statsTuple))
+	{
+		ReleaseVariableStats(vardata);
+		return false;
+	}
+	*nullfrac = ((Form_pg_statistic) GETSTRUCT(vardata.statsTuple))->stanullfrac;
+	if (nd)
+		*nd = get_variable_numdistinct(&vardata, &isdefault);
+	if (get_attstatsslot(&sslot, vardata.statsTuple, STATISTIC_KIND_MCV,
 						 InvalidOid, ATTSTATSSLOT_VALUES | ATTSTATSSLOT_NUMBERS))
 	{
+		*n = sslot.nvalues;
+		*vals = palloc(sizeof(Datum) * Max(sslot.nvalues, 1));
+		*freqs = palloc(sizeof(double) * Max(sslot.nvalues, 1));
 		for (int i = 0; i < sslot.nvalues; i++)
-			if (is_empty_ref(sslot.values[i]))
-			{
-				f = sslot.numbers[i];
-				break;
-			}
+		{
+			(*vals)[i] = PointerGetDatum(PG_DETOAST_DATUM_COPY(sslot.values[i]));
+			(*freqs)[i] = sslot.numbers[i];
+		}
 		free_attstatsslot(&sslot);
 	}
 	ReleaseVariableStats(vardata);
-	return f;
+	return true;
 }
 
-/* the operator's original estimate of "args" */
-static double
-orig_sel(OprEntry *oe, Oid opr, Oid coll, PlannerInfo *root, List *args,
-		 int varRelid, JoinType jointype, SpecialJoinInfo *sjinfo, bool join)
+static void
+add_group(List **groups, int64 kind, int type, double freq)
 {
-	if (join)
+	ListCell   *lc;
+	GroupFreq  *g;
+
+	if (freq <= 0)
+		return;
+	foreach(lc, *groups)
 	{
-		if (oe == NULL)
-			return DatumGetFloat8(DirectFunctionCall5Coll(eqjoinsel, coll, PointerGetDatum(root),
-														  ObjectIdGetDatum(opr), PointerGetDatum(args),
-														  Int16GetDatum(jointype), PointerGetDatum(sjinfo)));
-		if (!OidIsValid(oe->oldjoin))
-			return 0.5;
-		return DatumGetFloat8(OidFunctionCall5Coll(oe->oldjoin, coll, PointerGetDatum(root),
-												   ObjectIdGetDatum(opr), PointerGetDatum(args),
-												   Int16GetDatum(jointype), PointerGetDatum(sjinfo)));
+		g = lfirst(lc);
+		if (g->kind == kind && g->type == type)
+		{
+			g->freq += freq;
+			return;
+		}
 	}
-	if (oe == NULL)
-		return DatumGetFloat8(DirectFunctionCall4Coll(eqsel, coll, PointerGetDatum(root),
-													  ObjectIdGetDatum(opr), PointerGetDatum(args),
-													  Int32GetDatum(varRelid)));
-	if (!OidIsValid(oe->oldrest))
-		return 0.5;
-	return DatumGetFloat8(OidFunctionCall4Coll(oe->oldrest, coll, PointerGetDatum(root),
-											   ObjectIdGetDatum(opr), PointerGetDatum(args),
-											   Int32GetDatum(varRelid)));
+	g = palloc(sizeof(GroupFreq));
+	g->kind = kind;
+	g->type = type;
+	g->freq = freq;
+	*groups = lappend(*groups, g);
+}
+
+static bool side_stats_raw(PlannerInfo *root, RelOptInfo *rel, RefColInfo *ci,
+						   bool use_kind, bool use_type, SideStats *ss);
+
+/*
+ * Restriction of rel on its reference column against the empty value:
+ * 1 for "x = empty", -1 for "x <> empty", 0 for none.  1C writes "field is
+ * (not) filled" this way.
+ */
+static int
+empty_restriction(RelOptInfo *rel, AttrNumber att, Oid eqopr)
+{
+	Oid			neopr = get_negator(eqopr);
+	ListCell   *lc;
+
+	foreach(lc, rel->baserestrictinfo)
+	{
+		RestrictInfo *ri = lfirst(lc);
+		OpExpr	   *op = (OpExpr *) ri->clause;
+		Var		   *v;
+		Node	   *c;
+
+		if (!IsA(op, OpExpr) || list_length(op->args) != 2 ||
+			(op->opno != eqopr && op->opno != neopr))
+			continue;
+		v = strip_var(linitial(op->args));
+		c = lsecond(op->args);
+		if (v == NULL)
+		{
+			v = strip_var(lsecond(op->args));
+			c = linitial(op->args);
+		}
+		if (v == NULL || v->varno != rel->relid || v->varattno != att ||
+			!IsA(c, Const) || ((Const *) c)->constisnull ||
+			!is_empty_ref(((Const *) c)->constvalue))
+			continue;
+		return op->opno == eqopr ? 1 : -1;
+	}
+	return 0;
+}
+
+/*
+ * Condition the side on a restriction "kind IN (...)" (is_type false) or
+ * "type IN (...)" (is_type true) of its own relation.  The core multiplies
+ * the restriction's selectivity in separately, so S has to be the match
+ * probability among the rows that pass it: drop the empty groups the
+ * restriction excludes, keep the non-empty mass that remains, divide by the
+ * restriction's frequency.  Non-empty values carry kind and type 0x08.
+ */
+static void
+condition_side(PlannerInfo *root, RelOptInfo *rel, AttrNumber att, bool is_type,
+			   SideStats *ss)
+{
+	RefDecl		d;
+	RestrictInfo *ri;
+	List	   *values;
+	ListCell   *lc;
+	double		knull,
+				pr = 0,
+				kept = 0,
+				nonempty;
+	int			kn;
+	Datum	   *kv;
+	double	   *kf;
+	bool		nonempty_ok = false;
+	List	   *groups = NIL;
+
+	if (att == 0)
+		return;
+	memset(&d, 0, sizeof(d));
+	d.discatt = att;
+	d.disctype = BYTEAOID;
+	if (!disc_restriction(rel, &d, &values, &ri) || values == NIL)
+		return;
+	if (!column_mcv(root, rel, att, &knull, NULL, &kn, &kv, &kf) || kn == 0)
+		return;
+
+	foreach(lc, values)
+	{
+		Datum		v = PointerGetDatum(lfirst(lc));
+
+		for (int i = 0; i < kn; i++)
+			if (bytea_eq(kv[i], v))
+				pr += kf[i];
+		if (is_type ? type_key(v) == 0x08 : kind_key(v) != 0)
+			nonempty_ok = true;
+	}
+	if (pr <= 0)
+		return;					/* values outside the MCV list: leave as is */
+
+	foreach(lc, ss->groups)
+	{
+		GroupFreq  *g = lfirst(lc);
+		bool		keep = false;
+		ListCell   *lc2;
+
+		foreach(lc2, values)
+		{
+			Datum		v = PointerGetDatum(lfirst(lc2));
+
+			if (is_type)
+			{
+				if (type_key(v) == 0x08 ? g->kind != 0 :
+					(g->kind == 0 || g->kind == KIND_ANY) && (g->type < 0 || g->type == type_key(v)))
+					keep = true;
+			}
+			else if (g->kind == KIND_ANY || g->kind == kind_key(v))
+				keep = true;
+		}
+		if (keep)
+		{
+			kept += g->freq;
+			groups = lappend(groups, g);
+		}
+	}
+	kept = Min(kept, pr);
+	nonempty = nonempty_ok ? Max(0.0, Min(ss->f_nonempty, pr - kept)) : 0;
+	/* fewer kinds, fewer distinct non-empty values */
+	if (ss->f_nonempty > 0)
+		ss->nd_nonempty = Max(1.0, ss->nd_nonempty * nonempty / ss->f_nonempty);
+	for (int i = 0; i < ss->nmcv; i++)
+		ss->mcv_freqs[i] *= (ss->f_nonempty > 0 ? nonempty / ss->f_nonempty : 0) / pr;
+	if (!nonempty_ok)
+		ss->nmcv = 0;
+	foreach(lc, groups)
+		((GroupFreq *) lfirst(lc))->freq /= pr;
+	ss->groups = groups;
+	ss->f_empty = kept / pr;
+	ss->f_nonempty = nonempty / pr;
+	ss->nullfrac = 0;
+}
+
+/*
+ * Statistics of one side of "A.x = B.x", conditional on the side's own
+ * restrictions against the empty value, on its kind and on its type; false
+ * when the column has none.
+ */
+static bool
+side_stats(PlannerInfo *root, RelOptInfo *rel, RefColInfo *ci, bool use_kind,
+		   bool use_type, Oid eqopr, SideStats *ss)
+{
+	bool		ok = side_stats_raw(root, rel, ci, use_kind, use_type, ss);
+	int			er;
+	ListCell   *lc;
+
+	if (!ok)
+		return false;
+	er = empty_restriction(rel, ci->att, eqopr);
+	if (er < 0 && ss->f_nonempty > 0)
+	{
+		/* only non-empty rows: renormalize the non-empty distribution */
+		double		scale = 1.0 / ss->f_nonempty;
+
+		for (int i = 0; i < ss->nmcv; i++)
+			ss->mcv_freqs[i] *= scale;
+		ss->f_nonempty = 1.0;
+		ss->f_empty = 0;
+		ss->nullfrac = 0;
+		ss->groups = NIL;
+	}
+	else if (er > 0 && ss->f_empty > 0)
+	{
+		double		scale = 1.0 / ss->f_empty;
+
+		foreach(lc, ss->groups)
+			((GroupFreq *) lfirst(lc))->freq *= scale;
+		ss->f_empty = 1.0;
+		ss->f_nonempty = 0;
+		ss->nullfrac = 0;
+		ss->nmcv = 0;
+	}
+	if (use_kind)
+		condition_side(root, rel, ci->discatt, false, ss);
+	if (use_type)
+		condition_side(root, rel, ci->typeatt, true, ss);
+	return true;
+}
+
+/* statistics of one side of "A.x = B.x" from the column's statistics */
+static bool
+side_stats_raw(PlannerInfo *root, RelOptInfo *rel, RefColInfo *ci, bool use_kind,
+			   bool use_type, SideStats *ss)
+{
+	int			n;
+	Datum	   *vals;
+	double	   *freqs;
+	double		nd;
+	List	   *kgroups = NIL;	/* empty values by kind */
+	ListCell   *lc;
+
+	memset(ss, 0, sizeof(SideStats));
+	if (!column_mcv(root, rel, ci->att, &ss->nullfrac, &nd, &n, &vals, &freqs))
+		return false;
+
+	{
+		McvItem    *items = palloc(sizeof(McvItem) * Max(n, 1));
+
+		for (int i = 0; i < n; i++)
+		{
+			if (is_empty_ref(vals[i]))
+				ss->f_empty += freqs[i];
+			else
+			{
+				items[ss->nmcv].val = (bytea *) DatumGetPointer(vals[i]);
+				items[ss->nmcv].freq = freqs[i];
+				ss->nmcv++;
+			}
+		}
+		qsort(items, ss->nmcv, sizeof(McvItem), cmp_mcv_item);
+		ss->mcv_vals = palloc(sizeof(bytea *) * Max(ss->nmcv, 1));
+		ss->mcv_freqs = palloc(sizeof(double) * Max(ss->nmcv, 1));
+		for (int i = 0; i < ss->nmcv; i++)
+		{
+			ss->mcv_vals[i] = items[i].val;
+			ss->mcv_freqs[i] = items[i].freq;
+		}
+	}
+	ss->f_nonempty = Max(0.0, 1.0 - ss->nullfrac - ss->f_empty);
+	ss->nd_nonempty = Max(1.0, nd - (ss->f_empty > 0 ? 1 : 0));
+
+	if (ss->f_empty <= 0)
+		return true;
+
+	if (!use_kind || ci->discatt == 0)
+	{
+		add_group(&ss->groups, KIND_ANY, -1, ss->f_empty);
+		return true;
+	}
+
+	/* empty values by kind: an extended MCV on (kind, ref) first */
+	{
+		List	   *items;
+		double		covered;
+
+		if (empty_kind_dist(rel, ci->discatt, ci->att, &items, &covered) && covered > 0)
+		{
+			double		scale = ss->f_empty / covered;
+
+			foreach(lc, items)
+			{
+				KindFreq   *kf = lfirst(lc);
+
+				add_group(&kgroups, kind_key(kf->value), -1, kf->freq * scale);
+			}
+		}
+	}
+	if (kgroups == NIL)
+	{
+		/* a zero kind is always empty; spread the rest by kind frequency */
+		double		knull;
+		int			kn;
+		Datum	   *kv;
+		double	   *kf;
+		double		fzero = 0,
+					fother = 0,
+					rest;
+
+		if (!column_mcv(root, rel, ci->discatt, &knull, NULL, &kn, &kv, &kf) || kn == 0)
+			add_group(&kgroups, KIND_ANY, -1, ss->f_empty);
+		else
+		{
+			for (int i = 0; i < kn; i++)
+			{
+				if (kind_key(kv[i]) == 0)
+					fzero += kf[i];
+				else
+					fother += kf[i];
+			}
+			fzero = Min(fzero, ss->f_empty);
+			add_group(&kgroups, 0, -1, fzero);
+			rest = ss->f_empty - fzero;
+			if (rest > 0 && fother > 0)
+			{
+				for (int i = 0; i < kn; i++)
+					if (kind_key(kv[i]) != 0)
+						add_group(&kgroups, kind_key(kv[i]), -1, Min(kf[i], rest * kf[i] / fother));
+			}
+			else if (rest > 0)
+				add_group(&kgroups, KIND_ANY, -1, rest);
+		}
+	}
+
+	/* split empty values of kind zero by type: undefined, number, string, ... */
+	foreach(lc, kgroups)
+	{
+		GroupFreq  *g = lfirst(lc);
+		double		tnull;
+		int			tn = 0;
+		Datum	   *tv;
+		double	   *tf;
+		double		fnonref = 0;
+
+		if (g->kind == 0 && use_type && ci->typeatt != 0 &&
+			column_mcv(root, rel, ci->typeatt, &tnull, NULL, &tn, &tv, &tf) && tn > 0)
+		{
+			for (int i = 0; i < tn; i++)
+				if (type_key(tv[i]) != 0x08)
+					fnonref += tf[i];
+			if (fnonref > 0)
+			{
+				for (int i = 0; i < tn; i++)
+					if (type_key(tv[i]) != 0x08)
+						add_group(&ss->groups, 0, type_key(tv[i]), g->freq * tf[i] / fnonref);
+				continue;
+			}
+		}
+		add_group(&ss->groups, g->kind, -1, g->freq);
+	}
+	return true;
+}
+
+/*
+ * The S of "A.x = B.x", computed once per query and pair of columns.  Which
+ * companion clauses are equated (kind, type) is fixed once the equivalence
+ * classes are, so it is decided here too: the scans over the equivalence
+ * classes and the statistics lookups happen once per pair, not once per
+ * clause estimate (parameterized paths are not cached by the core).
+ */
+static PairEst *
+pair_est(PlannerInfo *root, QState *qs, Var *a, RefColInfo *ca, Var *b,
+		 RefColInfo *cb, Oid opr)
+{
+	ListCell   *lc;
+	PairEst    *pe;
+	MemoryContext old;
+	bool		use_kind,
+				use_type;
+
+	foreach(lc, qs->pairs)
+	{
+		pe = lfirst(lc);
+		if ((pe->rti_a == a->varno && pe->att_a == a->varattno &&
+			 pe->rti_b == b->varno && pe->att_b == b->varattno) ||
+			(pe->rti_a == b->varno && pe->att_a == b->varattno &&
+			 pe->rti_b == a->varno && pe->att_b == a->varattno))
+			return pe;
+	}
+
+	use_kind = pair_equated(root, a->varno, ca->discatt, b->varno, cb->discatt, opr);
+	use_type = use_kind && pair_equated(root, a->varno, ca->typeatt, b->varno, cb->typeatt, opr);
+
+	old = MemoryContextSwitchTo(qctx);
+	pe = palloc0(sizeof(PairEst));
+	pe->rti_a = a->varno;
+	pe->att_a = a->varattno;
+	pe->rti_b = b->varno;
+	pe->att_b = b->varattno;
+	pe->use_kind = use_kind;
+	pe->use_type = use_type;
+	pe->ok = side_stats(root, find_base_rel(root, a->varno), ca, use_kind, use_type, opr, &pe->sa) &&
+		side_stats(root, find_base_rel(root, b->varno), cb, use_kind, use_type, opr, &pe->sb);
+	if (pe->ok)
+	{
+		SideStats  *sa = &pe->sa,
+				   *sb = &pe->sb;
+		double		m = 0,
+					ma = 0,
+					mb = 0;
+		int			nm = 0,
+					i = 0,
+					j = 0;
+
+		/* empty groups: equal kind and type, or "any" on either side */
+		foreach(lc, sa->groups)
+		{
+			GroupFreq  *ga = lfirst(lc);
+			ListCell   *lc2;
+
+			foreach(lc2, sb->groups)
+			{
+				GroupFreq  *gb = lfirst(lc2);
+
+				if ((ga->kind == gb->kind || ga->kind == KIND_ANY || gb->kind == KIND_ANY) &&
+					(ga->type == gb->type || ga->type < 0 || gb->type < 0))
+					pe->s_empty += ga->freq * gb->freq;
+			}
+		}
+		pe->s_empty = Min(pe->s_empty, sa->f_empty * sb->f_empty);
+
+		/* non-empty values: merge of sorted MCVs, then the rest uniformly */
+		while (i < sa->nmcv && j < sb->nmcv)
+		{
+			int			c = cmp_bytea_ptr(&sa->mcv_vals[i], &sb->mcv_vals[j]);
+
+			if (c == 0)
+			{
+				m += sa->mcv_freqs[i] * sb->mcv_freqs[j];
+				ma += sa->mcv_freqs[i];
+				mb += sb->mcv_freqs[j];
+				nm++;
+				i++;
+				j++;
+			}
+			else if (c < 0)
+				i++;
+			else
+				j++;
+		}
+		pe->s_nonempty = m +
+			Max(0.0, sa->f_nonempty - ma) * Max(0.0, sb->f_nonempty - mb) /
+			Max(1.0, Max(sa->nd_nonempty - nm, sb->nd_nonempty - nm));
+	}
+	qs->pairs = lappend(qs->pairs, pe);
+	MemoryContextSwitchTo(old);
+
+	if (refsel_trace && pe->ok)
+		elog(NOTICE, "pg_refsel ref=ref: %s.%s = %s.%s%s%s: empty %.4f/%.4f -> %.4g, non-empty nd %.0f/%.0f -> %.4g, S=%g",
+			 get_rel_name(planner_rt_fetch(a->varno, root)->relid),
+			 get_attname(planner_rt_fetch(a->varno, root)->relid, a->varattno, false),
+			 get_rel_name(planner_rt_fetch(b->varno, root)->relid),
+			 get_attname(planner_rt_fetch(b->varno, root)->relid, b->varattno, false),
+			 use_kind ? " +kind" : "", use_type ? " +type" : "",
+			 pe->sa.f_empty, pe->sb.f_empty, pe->s_empty,
+			 pe->sa.nd_nonempty, pe->sb.nd_nonempty, pe->s_nonempty,
+			 pe->s_empty + pe->s_nonempty);
+	return pe;
+}
+
+/* are A.att_a and B.att_b equated (equivalence class or outer join clause)? */
+static bool
+pair_equated(PlannerInfo *root, Index ra, AttrNumber atta, Index rb, AttrNumber attb, Oid opr)
+{
+	if (atta == 0 || attb == 0)
+		return false;
+	return ec_has_pair(root, ra, atta, rb, attb) ||
+		joininfo_has_pair(find_base_rel(root, ra), atta, rb, attb, opr) ||
+		joininfo_has_pair(find_base_rel(root, rb), attb, ra, atta, opr);
+}
+
+/* the PairEst of "A.x = B.x" when both are reference columns, else NULL */
+static PairEst *
+lookup_pair(PlannerInfo *root, QState *qs, Var *a, Var *b, Oid opr)
+{
+	RefColInfo *ca,
+			   *cb;
+
+	if (a == NULL || b == NULL || a->varno == b->varno)
+		return NULL;
+	if ((ca = find_refcol(find_rel(qs, a->varno), a->varattno)) == NULL ||
+		(cb = find_refcol(find_rel(qs, b->varno), b->varattno)) == NULL)
+		return NULL;
+	return pair_est(root, qs, a, ca, b, cb, opr);
+}
+
+/*
+ * "A.x = B.x" between two reference columns: S, or -1.  'semi' gives the
+ * semi-join selectivity with A outside instead (share of A rows that have a
+ * partner).
+ */
+static double
+ref_ref_sel(PlannerInfo *root, Oid opr, List *args, int semi_outer)
+{
+	QState	   *qs;
+	PairEst    *pe;
+
+	if (list_length(args) != 2 || (qs = get_qstate(root, false)) == NULL)
+		return -1;
+	pe = lookup_pair(root, qs, strip_var(linitial(args)), strip_var(lsecond(args)), opr);
+	if (pe == NULL || !pe->ok)
+		return -1;
+
+	if (semi_outer > 0)
+	{
+		SideStats  *so,
+				   *si;
+		ListCell   *lc;
+		double		sel = 0;
+
+		/* the outer side must be one of the two relations */
+		if (semi_outer == (int) pe->rti_a)
+		{
+			so = &pe->sa;
+			si = &pe->sb;
+		}
+		else if (semi_outer == (int) pe->rti_b)
+		{
+			so = &pe->sb;
+			si = &pe->sa;
+		}
+		else
+			return -1;
+
+		/* an empty group of the outer side finds a partner if inner has it */
+		foreach(lc, so->groups)
+		{
+			GroupFreq  *go = lfirst(lc);
+			ListCell   *lc2;
+
+			foreach(lc2, si->groups)
+			{
+				GroupFreq  *gi = lfirst(lc2);
+
+				if ((go->kind == gi->kind || go->kind == KIND_ANY || gi->kind == KIND_ANY) &&
+					(go->type == gi->type || go->type < 0 || gi->type < 0))
+				{
+					sel += go->freq;
+					break;
+				}
+			}
+		}
+		sel += so->f_nonempty * Min(1.0, si->nd_nonempty / Max(so->nd_nonempty, 1.0));
+		CLAMP_PROBABILITY(sel);
+		return sel;
+	}
+	{
+		double		sel = pe->s_empty + pe->s_nonempty;
+
+		CLAMP_PROBABILITY(sel);
+		return sel;
+	}
 }
 
 /*
@@ -1335,8 +1938,7 @@ orig_sel(OprEntry *oe, Oid opr, Oid coll, PlannerInfo *root, List *args,
  * clause is not one.  'join' says which original estimator applies.
  */
 static double
-implied_kind_sel(PlannerInfo *root, Oid opr, Oid coll, List *args, int varRelid,
-				 JoinType jointype, SpecialJoinInfo *sjinfo, bool join)
+implied_kind_sel(PlannerInfo *root, Oid opr, List *args)
 {
 	QState	   *qs;
 	Var		   *a,
@@ -1347,12 +1949,9 @@ implied_kind_sel(PlannerInfo *root, Oid opr, Oid coll, List *args, int varRelid,
 			   *cb;
 	bool		ta,
 				tb;
-	OprEntry   *oe;
 
 	if (list_length(args) != 2 || (qs = get_qstate(root, false)) == NULL)
 		return -1;
-	ensure_cache();
-	oe = find_opr(opr);
 
 	a = strip_var(linitial(args));
 	b = strip_var(lsecond(args));
@@ -1379,7 +1978,13 @@ implied_kind_sel(PlannerInfo *root, Oid opr, Oid coll, List *args, int varRelid,
 		return 1.0;
 	}
 
-	/* "A.k = B.k" with A.x and B.x in one equivalence class */
+	/*
+	 * "A.k = B.k" (or "A.t = B.t") with A.x = B.x equated as well: the
+	 * reference clause carries the whole estimate (ref_ref_sel matches the
+	 * kinds and types of empty values), the kind clause is implied.  Only
+	 * when both reference columns have statistics, so that the reference
+	 * clause is really estimated by ref_ref_sel.
+	 */
 	if (a == NULL || b == NULL || a->varno == b->varno)
 		return -1;
 	ra = find_rel(qs, a->varno);
@@ -1387,65 +1992,23 @@ implied_kind_sel(PlannerInfo *root, Oid opr, Oid coll, List *args, int varRelid,
 	if ((ca = find_kindcol(ra, a->varattno, &ta)) == NULL ||
 		(cb = find_kindcol(rb, b->varattno, &tb)) == NULL || ta != tb)
 		return -1;
-	if (!ec_has_pair(root, a->varno, ca->att, b->varno, cb->att) &&
-		!joininfo_has_pair(find_base_rel(root, a->varno), ca->att, b->varno, cb->att, opr))
+	if (!pair_equated(root, a->varno, ca->att, b->varno, cb->att, opr))
 		return -1;
-
-	/*
-	 * "_TYPE = _TYPE" next to "_RTRef = _RTRef": the kind clause carries the
-	 * empty references, and with equal kinds two empty values are of the same
-	 * type, except for primitive values against an undefined one (both have a
-	 * zero kind).  Count the type clause once, as implied.
-	 */
-	if (ta && ca->discatt != 0 && cb->discatt != 0 &&
-		(ec_has_pair(root, a->varno, ca->discatt, b->varno, cb->discatt) ||
-		 joininfo_has_pair(find_base_rel(root, a->varno), ca->discatt, b->varno, cb->discatt, opr)))
 	{
-		if (refsel_trace)
-			elog(NOTICE, "pg_refsel implied: %s.%s = %s.%s by %s = %s, sel=1",
-				 get_rel_name(ra->relid), get_attname(ra->relid, a->varattno, false),
-				 get_rel_name(rb->relid), get_attname(rb->relid, b->varattno, false),
-				 get_attname(ra->relid, ca->discatt, false), get_attname(rb->relid, cb->discatt, false));
-		return 1.0;
+		Var		   *xa = makeVar(a->varno, ca->att, BYTEAOID, -1, InvalidOid, 0),
+				   *xb = makeVar(b->varno, cb->att, BYTEAOID, -1, InvalidOid, 0);
+		PairEst    *pe = lookup_pair(root, qs, xa, xb, opr);
+
+		/* implied only when the reference clause carries this column */
+		if (pe == NULL || !pe->ok || (ta ? !pe->use_type : !pe->use_kind))
+			return -1;
 	}
-
-	{
-		RelOptInfo *rela = find_base_rel(root, a->varno),
-				   *relb = find_base_rel(root, b->varno);
-		double		fa = empty_mcv_freq(root, rela, ca->att),
-					fb = empty_mcv_freq(root, relb, cb->att),
-					w = 0,
-					sk = 1,
-					sel;
-
-		if (fa > 0 && fb > 0)
-		{
-			Var		   *xa = copyObject(a),
-					   *xb = copyObject(b);
-			double		sx;
-
-			xa->varattno = ca->att;
-			xb->varattno = cb->att;
-			sx = orig_sel(oe, opr, coll, root, list_make2(xa, xb), varRelid,
-						  jointype, sjinfo, join);
-			w = (sx > 0) ? Min(1.0, fa * fb / sx) : 1.0;
-			if (w > 0)
-			{
-				sk = empty_kind_match(rela, a->varattno, ca->att, relb, b->varattno, cb->att);
-				if (sk < 0)
-					sk = orig_sel(oe, opr, coll, root, args, varRelid, jointype, sjinfo, join);
-			}
-		}
-		sel = (1.0 - w) + w * sk;
-		CLAMP_PROBABILITY(sel);
-		if (refsel_trace)
-			elog(NOTICE, "pg_refsel implied: %s.%s = %s.%s by %s = %s, empty share %.4f, sel=%g",
-				 get_rel_name(ra->relid), get_attname(ra->relid, a->varattno, false),
-				 get_rel_name(rb->relid), get_attname(rb->relid, b->varattno, false),
-				 get_attname(ra->relid, ca->att, false), get_attname(rb->relid, cb->att, false),
-				 w, sel);
-		return sel;
-	}
+	if (refsel_trace)
+		elog(NOTICE, "pg_refsel implied: %s.%s = %s.%s by %s = %s, sel=1",
+			 get_rel_name(ra->relid), get_attname(ra->relid, a->varattno, false),
+			 get_rel_name(rb->relid), get_attname(rb->relid, b->varattno, false),
+			 get_attname(ra->relid, ca->att, false), get_attname(rb->relid, cb->att, false));
+	return 1.0;
 }
 
 /* ------------------------------------------------------------------------
@@ -1464,8 +2027,7 @@ refsel_restrict(PG_FUNCTION_ARGS)
 
 	if (refsel_enabled && planner_depth > 0)
 	{
-		double		ks = implied_kind_sel(root, opr, PG_GET_COLLATION(), args, varRelid,
-										  JOIN_INNER, NULL, false);
+		double		ks = implied_kind_sel(root, opr, args);
 
 		if (ks >= 0)
 			PG_RETURN_FLOAT8(ks);
@@ -1494,6 +2056,18 @@ refsel_restrict(PG_FUNCTION_ARGS)
 		}
 	}
 
+	if (refsel_enabled && planner_depth > 0)
+	{
+		double		sel = ref_ref_sel(root, opr, args, 0);
+
+		if (sel >= 0)
+		{
+			if (refsel_trace)
+				elog(NOTICE, "pg_refsel restrict ref=ref (varRelid %d): sel=%g", varRelid, sel);
+			PG_RETURN_FLOAT8(sel);
+		}
+	}
+
 	ensure_cache();
 	oe = find_opr(opr);
 	if (oe == NULL)
@@ -1518,8 +2092,7 @@ refsel_join(PG_FUNCTION_ARGS)
 
 	if (refsel_enabled && planner_depth > 0 && sjinfo != NULL)
 	{
-		double		ks = implied_kind_sel(root, opr, PG_GET_COLLATION(), args, 0,
-										  jointype, sjinfo, true);
+		double		ks = implied_kind_sel(root, opr, args);
 
 		if (ks >= 0)
 			PG_RETURN_FLOAT8(ks);
@@ -1572,6 +2145,33 @@ refsel_join(PG_FUNCTION_ARGS)
 						 (int) jointype, rc->rti, rc->trti, pnz, trel->rows, trel->tuples, sel);
 				PG_RETURN_FLOAT8(sel);
 			}
+		}
+	}
+
+	if (refsel_enabled && planner_depth > 0 && sjinfo != NULL)
+	{
+		double		sel = -1;
+
+		if (jointype == JOIN_SEMI || jointype == JOIN_ANTI)
+		{
+			/* the outer side is the Var whose relation is in the LHS */
+			Var		   *a = list_length(args) == 2 ? strip_var(linitial(args)) : NULL,
+					   *b = list_length(args) == 2 ? strip_var(lsecond(args)) : NULL;
+
+			if (a && b && bms_is_member(a->varno, sjinfo->syn_lefthand) &&
+				!bms_is_member(b->varno, sjinfo->syn_lefthand))
+				sel = ref_ref_sel(root, opr, args, a->varno);
+			else if (a && b && bms_is_member(b->varno, sjinfo->syn_lefthand) &&
+					 !bms_is_member(a->varno, sjinfo->syn_lefthand))
+				sel = ref_ref_sel(root, opr, args, b->varno);
+		}
+		else
+			sel = ref_ref_sel(root, opr, args, 0);
+		if (sel >= 0)
+		{
+			if (refsel_trace)
+				elog(NOTICE, "pg_refsel join ref=ref (%d): sel=%g", (int) jointype, sel);
+			PG_RETURN_FLOAT8(sel);
 		}
 	}
 
