@@ -1296,6 +1296,9 @@ typedef struct SideStats
 	List	   *groups;			/* of GroupFreq: empty values */
 	List	   *nzkinds;		/* of GroupFreq: distribution of the non-zero
 								 * kinds (sums to 1), for KIND_NZ */
+	List	   *nekinds;		/* of GroupFreq: frequency of the non-empty
+								 * values of each kind; KIND_ANY for kinds
+								 * outside the kind column's MCV list */
 	int			nmcv;			/* non-empty MCV values, sorted */
 	bytea	  **mcv_vals;
 	double	   *mcv_freqs;
@@ -1430,6 +1433,7 @@ add_group(List **groups, int64 kind, int type, double freq)
 
 static bool side_stats_raw(PlannerInfo *root, RelOptInfo *rel, RefColInfo *ci,
 						   bool use_kind, bool use_type, SideStats *ss);
+static double nz_share(List *nzkinds, int64 k);
 
 /*
  * Restriction of rel on its reference column against the empty value:
@@ -1585,6 +1589,38 @@ condition_side(PlannerInfo *root, RelOptInfo *rel, AttrNumber att, bool is_type,
 	}
 	kept = Min(kept, pr);
 	nonempty = nonempty_ok ? Max(0.0, Min(ss->f_nonempty, pr - kept)) : 0;
+
+	/* non-empty values by kind: keep the restricted kinds */
+	{
+		List	   *ne = NIL;
+		double		nesum = 0;
+
+		foreach(lc, ss->nekinds)
+		{
+			GroupFreq  *k = lfirst(lc);
+			bool		keepk = false;
+			ListCell   *lc2;
+
+			foreach(lc2, values)
+			{
+				Datum		v = PointerGetDatum(lfirst(lc2));
+
+				if (is_type ? type_key(v) == 0x08 : (k->kind == kind_key(v)))
+					keepk = true;
+			}
+			if (keepk)
+			{
+				ne = lappend(ne, k);
+				nesum += k->freq;
+			}
+		}
+		/* the restricted kinds' non-empty mass is the better number */
+		if (ss->nekinds != NIL && !is_type)
+			nonempty = Min(nonempty, nesum);
+		foreach(lc, ne)
+			((GroupFreq *) lfirst(lc))->freq /= pr;
+		ss->nekinds = ne;
+	}
 	/* fewer kinds, fewer distinct non-empty values */
 	if (ss->f_nonempty > 0)
 		ss->nd_nonempty = Max(1.0, ss->nd_nonempty * nonempty / ss->f_nonempty);
@@ -1623,6 +1659,8 @@ side_stats(PlannerInfo *root, RelOptInfo *rel, RefColInfo *ci, bool use_kind,
 
 		for (int i = 0; i < ss->nmcv; i++)
 			ss->mcv_freqs[i] *= scale;
+		foreach(lc, ss->nekinds)
+			((GroupFreq *) lfirst(lc))->freq *= scale;
 		ss->f_nonempty = 1.0;
 		ss->f_empty = 0;
 		ss->nullfrac = 0;
@@ -1638,12 +1676,55 @@ side_stats(PlannerInfo *root, RelOptInfo *rel, RefColInfo *ci, bool use_kind,
 		ss->f_nonempty = 0;
 		ss->nullfrac = 0;
 		ss->nmcv = 0;
+		ss->nekinds = NIL;
 	}
 	if (use_kind)
 		condition_side(root, rel, ci->discatt, false, ss);
 	if (use_type)
 		condition_side(root, rel, ci->typeatt, true, ss);
 	return true;
+}
+
+/*
+ * Frequency of the non-empty values of each kind: the kind's frequency minus
+ * its empty values (known exactly for kind zero and from an extended MCV,
+ * by the kind distribution for the KIND_NZ group).
+ */
+static void
+fill_nekinds(PlannerInfo *root, RelOptInfo *rel, RefColInfo *ci, SideStats *ss)
+{
+	double		knull,
+				sum = 0;
+	int			kn;
+	Datum	   *kv;
+	double	   *kf;
+	ListCell   *lc;
+
+	if (ci->discatt == 0 ||
+		!column_mcv(root, rel, ci->discatt, &knull, NULL, &kn, &kv, &kf) || kn == 0)
+		return;
+	for (int i = 0; i < kn; i++)
+	{
+		int64		k = kind_key(kv[i]);
+		double		fe = 0,
+					f;
+
+		foreach(lc, ss->groups)
+		{
+			GroupFreq  *g = lfirst(lc);
+
+			if (g->kind == k)
+				fe += g->freq;
+			else if (g->kind == KIND_NZ && k != 0)
+				fe += g->freq * nz_share(ss->nzkinds, k);
+		}
+		f = Max(0.0, kf[i] - fe);
+		if (f > 0)
+			add_group(&ss->nekinds, k, -1, f);
+		sum += f;
+	}
+	if (ss->f_nonempty - sum > 1e-9)
+		add_group(&ss->nekinds, KIND_ANY, -1, ss->f_nonempty - sum);
 }
 
 /* statistics of one side of "A.x = B.x" from the column's statistics */
@@ -1688,12 +1769,15 @@ side_stats_raw(PlannerInfo *root, RelOptInfo *rel, RefColInfo *ci, bool use_kind
 	ss->f_nonempty = Max(0.0, 1.0 - ss->nullfrac - ss->f_empty);
 	ss->nd_nonempty = Max(1.0, nd - (ss->f_empty > 0 ? 1 : 0));
 
-	if (ss->f_empty <= 0)
-		return true;
-
 	if (!use_kind || ci->discatt == 0)
 	{
-		add_group(&ss->groups, KIND_ANY, -1, ss->f_empty);
+		if (ss->f_empty > 0)
+			add_group(&ss->groups, KIND_ANY, -1, ss->f_empty);
+		return true;
+	}
+	if (ss->f_empty <= 0)
+	{
+		fill_nekinds(root, rel, ci, ss);
 		return true;
 	}
 
@@ -1783,6 +1867,7 @@ side_stats_raw(PlannerInfo *root, RelOptInfo *rel, RefColInfo *ci, bool use_kind
 		}
 		add_group(&ss->groups, g->kind, -1, g->freq);
 	}
+	fill_nekinds(root, rel, ci, ss);
 	return true;
 }
 
@@ -1930,9 +2015,42 @@ pair_est(PlannerInfo *root, QState *qs, Var *a, RefColInfo *ca, Var *b,
 			else
 				j++;
 		}
-		pe->s_nonempty = m +
-			Max(0.0, sa->f_nonempty - ma) * Max(0.0, sb->f_nonempty - mb) /
-			Max(1.0, Max(sa->nd_nonempty - nm, sb->nd_nonempty - nm));
+		if (sa->nekinds != NIL && sb->nekinds != NIL && sa->f_nonempty > 0 && sb->f_nonempty > 0)
+		{
+			/*
+			 * Kinds equated: a non-empty value can only equal one of its own
+			 * kind.  The rest outside the MCV matches is spread uniformly
+			 * inside each kind, over that kind's share of the distinct
+			 * values.
+			 */
+			double		ra = Max(0.0, 1.0 - ma / sa->f_nonempty),
+						rb = Max(0.0, 1.0 - mb / sb->f_nonempty),
+						u = 0;
+
+			foreach(lc, sa->nekinds)
+			{
+				GroupFreq  *ka = lfirst(lc);
+				ListCell   *lc2;
+
+				foreach(lc2, sb->nekinds)
+				{
+					GroupFreq  *kb = lfirst(lc2);
+					double		nda,
+								ndb;
+
+					if (ka->kind != kb->kind)
+						continue;
+					nda = Max(1.0, (sa->nd_nonempty - nm) * ka->freq / sa->f_nonempty);
+					ndb = Max(1.0, (sb->nd_nonempty - nm) * kb->freq / sb->f_nonempty);
+					u += ka->freq * ra * kb->freq * rb / Max(nda, ndb);
+				}
+			}
+			pe->s_nonempty = m + u;
+		}
+		else
+			pe->s_nonempty = m +
+				Max(0.0, sa->f_nonempty - ma) * Max(0.0, sb->f_nonempty - mb) /
+				Max(1.0, Max(sa->nd_nonempty - nm, sb->nd_nonempty - nm));
 	}
 	qs->pairs = lappend(qs->pairs, pe);
 	MemoryContextSwitchTo(old);
@@ -2034,7 +2152,30 @@ ref_ref_sel(PlannerInfo *root, Oid opr, List *args, int semi_outer)
 				}
 			}
 		}
-		sel += so->f_nonempty * Min(1.0, si->nd_nonempty / Max(so->nd_nonempty, 1.0));
+		if (so->nekinds != NIL && si->nekinds != NIL && so->f_nonempty > 0 && si->f_nonempty > 0)
+		{
+			/* per kind: the share of the outer values that exist inside */
+			foreach(lc, so->nekinds)
+			{
+				GroupFreq  *ko = lfirst(lc);
+				ListCell   *lc2;
+
+				foreach(lc2, si->nekinds)
+				{
+					GroupFreq  *ki = lfirst(lc2);
+
+					if (ko->kind == ki->kind)
+					{
+						double		ndo = Max(1.0, so->nd_nonempty * ko->freq / so->f_nonempty),
+									ndi = Max(1.0, si->nd_nonempty * ki->freq / si->f_nonempty);
+
+						sel += ko->freq * Min(1.0, ndi / ndo);
+					}
+				}
+			}
+		}
+		else
+			sel += so->f_nonempty * Min(1.0, si->nd_nonempty / Max(so->nd_nonempty, 1.0));
 		CLAMP_PROBABILITY(sel);
 		return sel;
 	}

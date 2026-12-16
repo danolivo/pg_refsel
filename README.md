@@ -106,7 +106,12 @@ S = sum over empty groups g of fA(g) * fB(g)
 
 An empty group is (kind, type) of an empty value when the kind and type
 columns of both sides are equated next to the reference, a single group
-"empty" otherwise. The kind and type clauses then get selectivity 1: a filled
+"empty" otherwise. With the kinds equated the non-empty part is split by kind
+as well: a filled reference only meets references of its own kind, so outside
+the MCV matches it is `sum over kinds N of fA(N, filled) * fB(N, filled) /
+max(ndA(N), ndB(N))`, with the distinct values of a kind taken in proportion to
+its share of the filled values. Outer keys of a kind the inner side does not
+have get no matches. The kind and type clauses then get selectivity 1: a filled
 reference determines its kind, and the kinds of empty values are matched
 inside S.
 
@@ -157,6 +162,7 @@ of kind 2):
 | recorder = recorder, one kind of empty values, MCVs on (kind, reference) | 6 000 000 | 2 574 857 | 6 000 000 |
 | rows per probe, outer mostly undefined (inner: 74% undefined) | 14 652 | 98 | 14 652 |
 | rows per probe, outer recorder never empty | 0 | 51 | 1 |
+| rows per probe, outer keys of kinds 3 (absent inside) and 2 | 2.5 | 8 | 4 |
 
 Clauses with a constant (`ref = <empty>`), reference = reference, and targets
 without a unique index keep their usual estimates. A target whose unique index

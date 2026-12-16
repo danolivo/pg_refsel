@@ -305,11 +305,11 @@ END $$;
 SELECT * FROM report2();
  id |                                                    descr                                                    | actual  | est_off | est_on  
 ----+-------------------------------------------------------------------------------------------------------------+---------+---------+---------
- 21 | composite = composite: _TYPE, _RTRef, _RRRef                                                                | 1720000 |  517135 | 1522597
- 22 | composite = composite, non-empty only (the core's estimate of the reference clause ignores the restriction) |  420000 |  344757 |  420000
- 23 | recorder = recorder                                                                                         |   68400 |   22800 |   68400
+ 21 | composite = composite: _TYPE, _RTRef, _RRRef                                                                | 1720000 |  517135 | 1522068
+ 22 | composite = composite, non-empty only (the core's estimate of the reference clause ignores the restriction) |  420000 |  344757 |  419470
+ 23 | recorder = recorder                                                                                         |   68400 |   22800 |   68394
  24 | LEFT JOIN on the composite                                                                                  |       0 |       1 |       1
- 25 | EXISTS on the composite                                                                                     |    6000 |    6000 |    6000
+ 25 | EXISTS on the composite                                                                                     |    6000 |    6000 |    5792
  26 | kinds without the reference (must not change)                                                               |  867200 |  889011 |  889011
  27 | kind and reference against constants                                                                        |     400 |      69 |     400
  28 | kind and empty reference (must not change)                                                                  |    1000 |    1000 |    1000
@@ -325,7 +325,7 @@ SELECT * FROM report2() WHERE id IN (21, 23, 24);
  id |                    descr                     | actual  | est_off | est_on  
 ----+----------------------------------------------+---------+---------+---------
  21 | composite = composite: _TYPE, _RTRef, _RRRef | 1720000 |  517135 | 1720000
- 23 | recorder = recorder                          |   68400 |   22800 |   68400
+ 23 | recorder = recorder                          |   68400 |   22800 |   68394
  24 | LEFT JOIN on the composite                   |       0 |       1 |       1
 (3 rows)
 
@@ -389,7 +389,7 @@ SELECT * FROM report2() WHERE id >= 29;
 ----+-------------------------------------------------+---------+---------+---------
  29 | recorder = recorder, kind 1 only                |   10000 | 1287429 | 1374000
  30 | recorder = recorder, kind 2 only (empty values) | 6000000 | 2574857 | 2581453
- 31 | recorder = recorder, a filled                   |   10000 | 1544915 |   10000
+ 31 | recorder = recorder, a filled                   |   10000 | 1544915 |    9856
 (3 rows)
 
 -- without joint statistics the empty values are spread over the kinds; an
@@ -458,6 +458,51 @@ SELECT * FROM probe3_report();
  composite, outer mostly undefined |          14652.0 |      98 |  14652
  recorder, never empty             |              0.0 |      51 |      1
 (2 rows)
+
+-- filled references of a kind that the inner side does not have: the kinds
+-- are equated, so a non-empty value only meets values of its own kind
+CREATE TABLE _accumrg70 (_recordertref bytea, _recorderrref bytea, _n int);
+INSERT INTO _accumrg70 SELECT code(1), ref(700000 + i % 1000), i FROM generate_series(1, 18000) i;	-- kind 1: 1000 documents, 18 rows each
+INSERT INTO _accumrg70 SELECT code(2), ref(710000 + i % 200), i FROM generate_series(1, 2000) i;	-- kind 2: 200 documents, 10 rows each
+CREATE INDEX ON _accumrg70 (_recordertref, _recorderrref);
+CREATE TABLE _keys71 (_q_000_f_000tref bytea, _q_000_f_000rref bytea);
+INSERT INTO _keys71 SELECT code(3), ref(720000 + i) FROM generate_series(1, 300) i;		-- kind 3: not in _accumrg70
+INSERT INTO _keys71 SELECT code(2), ref(710000 + i) FROM generate_series(1, 100) i;		-- kind 2
+ANALYZE _accumrg70, _keys71;
+CREATE FUNCTION probe4(cond text) RETURNS float8 LANGUAGE plpgsql AS $$
+DECLARE p jsonb; r float8;
+BEGIN
+	SET LOCAL enable_hashjoin = off;
+	SET LOCAL enable_mergejoin = off;
+	SET LOCAL enable_seqscan = off;
+	SET LOCAL enable_bitmapscan = off;
+	SET LOCAL enable_material = off;
+	EXECUTE 'EXPLAIN (FORMAT JSON) SELECT 1 FROM _keys71 k JOIN _accumrg70 r ON r._recordertref = k._q_000_f_000tref AND r._recorderrref = k._q_000_f_000rref WHERE ' || cond INTO p;
+	SELECT (n->>'Plan Rows')::float8 INTO r FROM jsonb_path_query(p, 'lax $.**') n
+	 WHERE n ? 'Node Type' AND n->>'Relation Name' = '_accumrg70' LIMIT 1;
+	RETURN r;
+END $$;
+CREATE FUNCTION probe4_report() RETURNS TABLE (keys text, actual_per_probe numeric, est_off float8, est_on float8)
+LANGUAGE plpgsql AS $$
+DECLARE c text;
+BEGIN
+	FOREACH c IN ARRAY ARRAY['k._q_000_f_000tref = ''\x00000003''', 'k._q_000_f_000tref = ''\x00000002''', 'true'] LOOP
+		EXECUTE 'SELECT round(count(r.*)::numeric / (SELECT count(*) FROM _keys71 k WHERE ' || c || '), 1) FROM _keys71 k JOIN _accumrg70 r ON r._recordertref = k._q_000_f_000tref AND r._recorderrref = k._q_000_f_000rref WHERE ' || c INTO actual_per_probe;
+		keys := c;
+		SET LOCAL pg_refsel.enabled = off;
+		est_off := probe4(c);
+		SET LOCAL pg_refsel.enabled = on;
+		est_on := probe4(c);
+		RETURN NEXT;
+	END LOOP;
+END $$;
+SELECT * FROM probe4_report();
+               keys                | actual_per_probe | est_off | est_on 
+-----------------------------------+------------------+---------+--------
+ k._q_000_f_000tref = '\x00000003' |              0.0 |       1 |      1
+ k._q_000_f_000tref = '\x00000002' |             10.0 |       2 |     17
+ true                              |              2.5 |       8 |      4
+(3 rows)
 
 SET pg_refsel.trace = on;
 EXPLAIN (COSTS OFF) SELECT 1 FROM _inforg30 a JOIN _inforg32 b ON a._fld31_type = b._fld33_type AND a._fld31_rtref = b._fld33_rtref AND a._fld31_rrref = b._fld33_rrref;
