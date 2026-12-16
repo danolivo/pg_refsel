@@ -113,7 +113,7 @@ inside S.
 | frequency | source |
 |---|---|
 | empty values | MCV of the reference column |
-| empty values by kind | extended MCV on (kind, reference); without it a zero kind is taken as always empty (undefined and primitive values of a composite field) and the remaining empty values are spread over the kinds in proportion to their frequency |
+| empty values by kind | extended MCV on (kind, reference). Without it only what is certain: a zero kind is always empty (undefined and primitive values of a composite field), so that group is exact; the empty values of non-zero kinds form one group matched by the kind columns' distribution, which is the core's own independence assumption applied to this part only |
 | kind zero by type | MCV of the type column (undefined, number, string, ...) |
 
 Each side is conditioned on its own restrictions `ref = empty`, `ref <> empty`,
@@ -121,7 +121,7 @@ Each side is conditioned on its own restrictions `ref = empty`, `ref <> empty`,
 is the match probability among the rows that pass them. For a semi or anti
 join S becomes the share of outer rows with a partner.
 
-Without extended statistics the spread of empty values over kinds is a guess.
+Without extended statistics the kinds of non-zero-kind empty values are assumed independent of the reference, as the core assumes.
 For references of a register, where empty values of one kind are common,
 create an MCV on the pair:
 

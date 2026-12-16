@@ -1263,22 +1263,26 @@ empty_kind_dist(RelOptInfo *rel, AttrNumber kindatt, AttrNumber refatt,
  * matched inside S.
  *
  * Group frequencies: from an extended MCV on (kind, reference) when there is
- * one; otherwise a zero kind is taken as always empty (undefined and
- * primitive values of a composite field), and the remaining empty values are
- * spread over the non-zero kinds in proportion to the kinds' frequencies.
+ * one.  Otherwise only what is certain is used: a zero kind is always empty
+ * (undefined and primitive values of a composite field), so its frequency is
+ * the zero kind's frequency.  Which non-zero kinds the remaining empty values
+ * have is unknown: they form one group, matched with probability that two
+ * non-zero kinds agree, from the kind columns' MCVs -- what the core assumes
+ * for the whole clause, applied to this part only.
  * Empty values of kind zero are split by the type column's MCV (undefined,
  * number, string, ...) when the type columns are equated.
  * ------------------------------------------------------------------------
  */
 
-#define KIND_ANY	(-1)
+#define KIND_ANY	(-1)		/* any kind: kinds are not compared */
+#define KIND_NZ		(-2)		/* some non-zero kind, which one is unknown */
 
 static bool pair_equated(PlannerInfo *root, Index ra, AttrNumber atta, Index rb,
 						 AttrNumber attb, Oid opr);
 
 typedef struct GroupFreq
 {
-	int64		kind;			/* 4-byte kind as unsigned, or KIND_ANY */
+	int64		kind;			/* 4-byte kind as unsigned, KIND_ANY or KIND_NZ */
 	int			type;			/* type byte, or -1 */
 	double		freq;
 } GroupFreq;
@@ -1290,6 +1294,8 @@ typedef struct SideStats
 	double		f_nonempty;
 	double		nd_nonempty;	/* distinct non-empty values */
 	List	   *groups;			/* of GroupFreq: empty values */
+	List	   *nzkinds;		/* of GroupFreq: distribution of the non-zero
+								 * kinds (sums to 1), for KIND_NZ */
 	int			nmcv;			/* non-empty MCV values, sorted */
 	bytea	  **mcv_vals;
 	double	   *mcv_freqs;
@@ -1517,6 +1523,47 @@ condition_side(PlannerInfo *root, RelOptInfo *rel, AttrNumber att, bool is_type,
 		bool		keep = false;
 		ListCell   *lc2;
 
+		if (g->kind == KIND_NZ)
+		{
+			/* the share of the restricted kinds among the non-zero ones */
+			double		share = 0;
+
+			if (is_type)
+			{
+				foreach(lc2, values)
+					if (type_key(PointerGetDatum(lfirst(lc2))) == 0x08)
+						share = 1;
+			}
+			else
+			{
+				List	   *nz = NIL;
+
+				foreach(lc2, ss->nzkinds)
+				{
+					GroupFreq  *k = lfirst(lc2);
+					ListCell   *lc3;
+
+					foreach(lc3, values)
+						if (kind_key(PointerGetDatum(lfirst(lc3))) == k->kind)
+						{
+							share += k->freq;
+							nz = lappend(nz, k);
+							break;
+						}
+				}
+				foreach(lc2, nz)
+					((GroupFreq *) lfirst(lc2))->freq /= Max(share, 1e-10);
+				ss->nzkinds = nz;
+			}
+			if (share > 0)
+			{
+				g->freq *= share;
+				kept += g->freq;
+				groups = lappend(groups, g);
+			}
+			continue;
+		}
+
 		foreach(lc2, values)
 		{
 			Datum		v = PointerGetDatum(lfirst(lc2));
@@ -1692,11 +1739,18 @@ side_stats_raw(PlannerInfo *root, RelOptInfo *rel, RefColInfo *ci, bool use_kind
 			fzero = Min(fzero, ss->f_empty);
 			add_group(&kgroups, 0, -1, fzero);
 			rest = ss->f_empty - fzero;
+
+			/*
+			 * Which non-zero kinds the remaining empty values have is not
+			 * known without an extended MCV: keep them as one group and match
+			 * it the way the core would, by the distribution of the kinds.
+			 */
 			if (rest > 0 && fother > 0)
 			{
+				add_group(&kgroups, KIND_NZ, -1, rest);
 				for (int i = 0; i < kn; i++)
 					if (kind_key(kv[i]) != 0)
-						add_group(&kgroups, kind_key(kv[i]), -1, Min(kf[i], rest * kf[i] / fother));
+						add_group(&ss->nzkinds, kind_key(kv[i]), -1, kf[i] / fother);
 			}
 			else if (rest > 0)
 				add_group(&kgroups, KIND_ANY, -1, rest);
@@ -1730,6 +1784,65 @@ side_stats_raw(PlannerInfo *root, RelOptInfo *rel, RefColInfo *ci, bool use_kind
 		add_group(&ss->groups, g->kind, -1, g->freq);
 	}
 	return true;
+}
+
+/* probability that the non-zero kinds of two empty values agree */
+static double
+nz_match(List *ka, List *kb)
+{
+	ListCell   *la,
+			   *lb;
+	double		p = 0;
+
+	foreach(la, ka)
+	{
+		GroupFreq  *x = lfirst(la);
+
+		foreach(lb, kb)
+		{
+			GroupFreq  *y = lfirst(lb);
+
+			if (x->kind == y->kind)
+				p += x->freq * y->freq;
+		}
+	}
+	return p;
+}
+
+/* share of the KIND_NZ group of side ss that has kind k */
+static double
+nz_share(List *nzkinds, int64 k)
+{
+	ListCell   *lc;
+
+	foreach(lc, nzkinds)
+	{
+		GroupFreq  *g = lfirst(lc);
+
+		if (g->kind == k)
+			return g->freq;
+	}
+	return 0;
+}
+
+/*
+ * Probability that an empty value of group ga (side A) equals one of group
+ * gb (side B).
+ */
+static double
+group_match(GroupFreq *ga, SideStats *sa, GroupFreq *gb, SideStats *sb)
+{
+	if (ga->type >= 0 && gb->type >= 0 && ga->type != gb->type)
+		return 0;
+	if (ga->kind == KIND_ANY || gb->kind == KIND_ANY)
+		return 1;
+	if (ga->kind == KIND_NZ && gb->kind == KIND_NZ)
+		return nz_match(sa->nzkinds, sb->nzkinds);
+	if (ga->kind == KIND_NZ)
+		return gb->kind == 0 ? 0 : nz_share(sa->nzkinds, gb->kind);
+	if (gb->kind == KIND_NZ)
+		return ga->kind == 0 ? 0 : nz_share(sb->nzkinds, ga->kind);
+	return ga->kind == gb->kind ? 1 : 0;
 }
 
 /*
@@ -1793,9 +1906,7 @@ pair_est(PlannerInfo *root, QState *qs, Var *a, RefColInfo *ca, Var *b,
 			{
 				GroupFreq  *gb = lfirst(lc2);
 
-				if ((ga->kind == gb->kind || ga->kind == KIND_ANY || gb->kind == KIND_ANY) &&
-					(ga->type == gb->type || ga->type < 0 || gb->type < 0))
-					pe->s_empty += ga->freq * gb->freq;
+				pe->s_empty += ga->freq * gb->freq * group_match(ga, sa, gb, sb);
 			}
 		}
 		pe->s_empty = Min(pe->s_empty, sa->f_empty * sb->f_empty);
@@ -1913,10 +2024,12 @@ ref_ref_sel(PlannerInfo *root, Oid opr, List *args, int semi_outer)
 			{
 				GroupFreq  *gi = lfirst(lc2);
 
-				if ((go->kind == gi->kind || go->kind == KIND_ANY || gi->kind == KIND_ANY) &&
-					(go->type == gi->type || go->type < 0 || gi->type < 0))
+				double		p = group_match(go, so, gi, si);
+
+				if (p > 0)
 				{
-					sel += go->freq;
+					/* the outer group finds a partner with probability p */
+					sel += go->freq * Min(1.0, p);
 					break;
 				}
 			}
